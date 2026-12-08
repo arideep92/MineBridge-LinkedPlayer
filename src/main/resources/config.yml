@@ -1,0 +1,15 @@
+# Minecraft UUID security:
+# Keep this false only behind authenticated proxy forwarding and network isolation.
+security:
+  require-online-mode: true
+
+linking:
+  code-lifetime-seconds: 300
+  confirmation-lifetime-seconds: 300
+
+database:
+  file: linked-player.db
+  busy-timeout-millis: 5000
+
+hmac:
+  secret-file: hmac.key
