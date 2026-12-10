@@ -1,16 +1,24 @@
 package com.minebridge.linkedplayer;
 
+import com.minebridge.api.extension.ExtensionDescriptor;
+import com.minebridge.api.extension.MineBridgeBootstrap;
+import com.minebridge.api.extension.MineBridgeExtension;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.runtime.LinkedPlayerRuntime;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -117,6 +125,50 @@ class LinkedPlayerExtensionLifecycleTest {
         org.junit.jupiter.api.Assertions.assertThrows(
             IllegalStateException.class, runtime::start);
         assertNoDatabaseWriterThread();
+    }
+
+    @Test
+    void registerPassesSameInstanceWithAttachedRuntimeToBootstrap() throws Exception {
+        LinkedPlayerExtension extension = new LinkedPlayerExtension();
+        LinkedPlayerRuntime runtime = mock(LinkedPlayerRuntime.class);
+        MineBridgeBootstrap bootstrap = mock(MineBridgeBootstrap.class);
+        MineBridgeExtensionContext context = mock(MineBridgeExtensionContext.class);
+
+        extension.attachRuntime(runtime);
+        extension.register(bootstrap);
+
+        ArgumentCaptor<MineBridgeExtension> captor = ArgumentCaptor.forClass(MineBridgeExtension.class);
+        verify(bootstrap).register(any(ExtensionDescriptor.class), captor.capture());
+        MineBridgeExtension registered = captor.getValue();
+        assertSame(extension, registered);
+
+        registered.onExtensionEnable(context);
+        verify(runtime).extensionEnabled(context);
+        assertTrue(extension.isEnabled());
+
+        registered.onExtensionDisable();
+        verify(runtime).shutdownOnce();
+        assertFalse(extension.isEnabled());
+    }
+
+    @Test
+    void failedRegistrationCleansUpRuntimeAndLeavesExtensionDisabledIdempotently() {
+        LinkedPlayerExtension extension = new LinkedPlayerExtension();
+        LinkedPlayerRuntime runtime = mock(LinkedPlayerRuntime.class);
+        MineBridgeBootstrap bootstrap = mock(MineBridgeBootstrap.class);
+        doThrow(new IllegalStateException("registration failed"))
+            .when(bootstrap).register(any(ExtensionDescriptor.class), any(MineBridgeExtension.class));
+
+        extension.attachRuntime(runtime);
+        assertThrows(IllegalStateException.class, () -> extension.register(bootstrap));
+
+        extension.onRuntimeStartFailed();
+        extension.onExtensionEnable(mock(MineBridgeExtensionContext.class));
+        extension.onExtensionDisable();
+        extension.onBukkitDisable();
+
+        verify(runtime).shutdownOnce();
+        assertFalse(extension.isEnabled());
     }
 
     private static void assertNoDatabaseWriterThread() {

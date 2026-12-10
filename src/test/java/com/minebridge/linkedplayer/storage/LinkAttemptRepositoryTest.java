@@ -298,4 +298,274 @@ class LinkAttemptRepositoryTest {
             }
         }).join();
     }
+
+    @Test
+    void expiredLinkingCodeIsRejected() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("expired-code.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+
+        repository.createPending(
+            "attempt-expired", "discord-expired", new byte[32],
+            now, now.minusSeconds(60)).join();
+
+        assertEquals(LinkAttemptRepository.ClaimResult.EXPIRED,
+            repository.claim("attempt-expired", new byte[32],
+                "uuid-expired", "expired-name",
+                now, now.plusSeconds(300)).join());
+        assertEquals("EXPIRED", stateOf(db, "attempt-expired"));
+
+        db.shutdown();
+    }
+
+    @Test
+    void alreadyClaimedAttemptCannotBeReused() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("already-claimed.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+
+        repository.createPending("attempt-used", "discord-used",
+            digest, now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-used", digest, "uuid-used", "used-name",
+                now, now.plusSeconds(300)).join());
+
+        // Replaying a valid digest on an already-claimed attempt is rejected as
+        // an invalid state transition rather than leaking success.
+        assertEquals(LinkAttemptRepository.ClaimResult.INVALID_STATE,
+            repository.claim("attempt-used", digest, "uuid-other", "other-name",
+                now, now.plusSeconds(300)).join());
+        assertEquals("AWAITING_DISCORD_CONFIRMATION", stateOf(db, "attempt-used"));
+
+        // A nonexistent attempt must not be able to claim the same UUID.
+        assertEquals(LinkAttemptRepository.ClaimResult.NOT_FOUND,
+            repository.claim("no-such-attempt", digest, "uuid-used", "spoof-name",
+                now, now.plusSeconds(300)).join());
+
+        db.shutdown();
+    }
+
+    @Test
+    void linkAttemptCannotBeConfirmedTwice() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("double-confirm.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+
+        repository.createPending("attempt-twice", "discord-twice",
+            digest, now, now.plusSeconds(300)).join();
+
+        repository.claim("attempt-twice", digest, "uuid-twice", "twist-name",
+            now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ConfirmationResult.CONFIRMED,
+            repository.confirm("attempt-twice", "discord-twice", now).join());
+
+        assertEquals(LinkAttemptRepository.ConfirmationResult.ALREADY_LINKED,
+            repository.confirm("attempt-twice", "discord-twice", now).join());
+
+        db.shutdown();
+    }
+
+    @Test
+    void confirmRejectsWrongActor() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("wrong-actor.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+
+        repository.createPending("attempt-wrong", "discord-wrong", digest,
+            now, now.plusSeconds(300)).join();
+
+        repository.claim("attempt-wrong", digest, "uuid-wrong", "wrong-name",
+            now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ConfirmationResult.UNAUTHORIZED,
+            repository.confirm("attempt-wrong", "other-discord", now).join());
+
+        assertEquals(LinkAttemptRepository.ConfirmationResult.CONFIRMED,
+            repository.confirm("attempt-wrong", "discord-wrong", now).join());
+
+        db.shutdown();
+    }
+
+    @Test
+    void expiredConfirmationIsRejected() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("expired-confirm.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+
+        repository.createPending("attempt-expired-c", "discord-expired-c",
+            digest, now, now.plusSeconds(300)).join();
+
+        repository.claim("attempt-expired-c", digest, "uuid-expired-c", "expired-c-name",
+            now, now.plusSeconds(300)).join();
+
+        Instant afterExpiry = now.plusSeconds(301);
+        assertEquals(LinkAttemptRepository.ConfirmationResult.EXPIRED,
+            repository.confirm("attempt-expired-c", "discord-expired-c", afterExpiry).join());
+
+        db.shutdown();
+    }
+
+    @Test
+    void confirmRollbackLeavesNoPartialLinkWhenMappingInsertFails() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("confirm-rollback.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+
+        // Fail the mapping insert while this temp trigger exists. The trigger
+        // fires after confirm() has already set state = 'LINKED' and inserted
+        // the audit row, so the enclosing transaction must roll those back.
+        db.inWriteTransaction(connection -> {
+            connection.prepareStatement("""
+                CREATE TEMP TRIGGER fail_confirm_mapping
+                BEFORE INSERT ON permanent_links
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated mapping insert failure');
+                END
+                """).execute();
+            return null;
+        }).join();
+
+        repository.createPending("attempt-rb", "discord-conflicting",
+            digest, now, now.plusSeconds(300)).join();
+        repository.claim("attempt-rb", digest, "uuid-conflicting", "rb-name",
+            now, now.plusSeconds(300)).join();
+
+        assertThrows(java.util.concurrent.CompletionException.class,
+            () -> repository.confirm("attempt-rb", "discord-conflicting", now).join());
+
+        // Attempt rolled back to its pre-confirm state.
+        assertEquals("AWAITING_DISCORD_CONFIRMATION", stateOf(db, "attempt-rb"));
+
+        // Audit row was rolled back too.
+        int audit = db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(
+                "SELECT count(*) FROM confirmation_audit WHERE attempt_id = 'attempt-rb'");
+                 var result = statement.executeQuery()) {
+                result.next();
+                return result.getInt(1);
+            }
+        }).join();
+        assertEquals(0, audit);
+
+        // No permanent mapping was created: rollback removed the partial link.
+        int mappings = db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(
+                "SELECT count(*) FROM permanent_links");
+                 var result = statement.executeQuery()) {
+                result.next();
+                return result.getInt(1);
+            }
+        }).join();
+        assertEquals(0, mappings);
+
+        db.shutdown();
+    }
+
+    @Test
+    void fullLinkingFlowUsesHmacDigestOfGeneratedCode() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("hmac-flow.db"));
+        db.initialize();
+        var generator = new com.minebridge.linkedplayer.security.LinkingCodeGenerator();
+        var digester = new com.minebridge.linkedplayer.security.HmacDigestService(
+            new byte[32]);
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        String discordId = "discord-hmac";
+        String minecraftUuid = "uuid-hmac";
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+
+        String rawCode = generator.generate();
+        byte[] digest = digester.digest(rawCode);
+
+        // createPending persists the 32-byte HMAC-SHA256 digest, not the raw code.
+        assertTrue(repository.createPending(
+            "attempt-hmac", discordId, digest, now, now.plusSeconds(300)).join());
+
+        // The stored value is the digest, never the raw code.
+        int rawOccurrences = db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(
+                "SELECT count(*) FROM link_attempt WHERE code_digest = ?")) {
+                statement.setBytes(1, rawCode.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                try (var result = statement.executeQuery()) {
+                    result.next();
+                    return result.getInt(1);
+                }
+            }
+        }).join();
+        assertEquals(0, rawOccurrences);
+
+        // Claiming with the digest derived from the raw code succeeds.
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-hmac", digest, minecraftUuid, "HmacPlayer",
+                now, now.plusSeconds(300)).join());
+
+        // The discord initiator confirms and the permanent mapping is created.
+        assertEquals(LinkAttemptRepository.ConfirmationResult.CONFIRMED,
+            repository.confirm("attempt-hmac", discordId, now).join());
+
+        // Verify the resulting permanent Minecraft/Discord mapping in both directions.
+        assertEquals(minecraftUuid, mappingValue(db, "minecraft_uuid", discordId));
+        assertEquals(discordId, mappingValue(db, "discord_snowflake", minecraftUuid));
+
+        db.shutdown();
+    }
+
+    @Test
+    void claimingWithWrongHmacDigestIsRejectedAndLeavesAttemptPending() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("hmac-wrong.db"));
+        db.initialize();
+        var generator = new com.minebridge.linkedplayer.security.LinkingCodeGenerator();
+        var digester = new com.minebridge.linkedplayer.security.HmacDigestService(
+            new byte[32]);
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+
+        byte[] digest = digester.digest(generator.generate());
+        byte[] wrongDigest = new byte[32];
+        wrongDigest[0] = 9;
+
+        repository.createPending("attempt-hmac-wrong", "discord-hmac-wrong",
+            digest, now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ClaimResult.NOT_FOUND,
+            repository.claim("attempt-hmac-wrong", wrongDigest, "uuid-hmac-wrong",
+                "name", now, now.plusSeconds(300)).join());
+        assertEquals("PENDING_CODE", stateOf(db, "attempt-hmac-wrong"));
+
+        // Correct digest still works afterwards.
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-hmac-wrong", digest, "uuid-hmac-wrong",
+                "name", now, now.plusSeconds(300)).join());
+
+        db.shutdown();
+    }
+
+    private static String mappingValue(DatabaseManager db, String column, String keyValue) {
+        String sql = "SELECT " + column + " FROM permanent_links WHERE "
+            + ("minecraft_uuid".equals(column)
+                ? "discord_snowflake = ?" : "minecraft_uuid = ?");
+        return db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setString(1, keyValue);
+                try (var result = statement.executeQuery()) {
+                    if (!result.next()) {
+                        throw new AssertionError("Missing permanent link for " + keyValue);
+                    }
+                    return result.getString(1);
+                }
+            }
+        }).join();
+    }
 }

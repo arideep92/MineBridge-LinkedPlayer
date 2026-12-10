@@ -10,7 +10,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -410,6 +412,114 @@ class DatabaseManagerTest {
         db.shutdown();
     }
 
+    @Test
+    void writerThreadIsDaemon() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("daemon.db"));
+        db.initialize();
+        try {
+            Thread writer = Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.isAlive()
+                    && thread.getName().equals("minebridge-linkedplayer-db"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("writer thread not found"));
+            assertTrue(writer.isDaemon(),
+                "writer thread must be daemon so a stuck operation cannot block JVM exit");
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    @Test
+    void queuedTaskCannotStartAfterShutdownClassification() throws Exception {
+        // Deterministically parks the writer immediately before WriterTask.run()
+        // for the queued task, then runs shutdown classification. The queued
+        // task must be classified cancelled and must never execute, even when
+        // its run() is finally released after shutdown has returned.
+        JdbcPlan plan = new JdbcPlan();
+        CountDownLatch sentinelClosed = new CountDownLatch(1);
+        plan.closedLatch = sentinelClosed;
+        PausingExecutor executor = new PausingExecutor();
+        DatabaseManager db = new DatabaseManager(
+            tempDir.resolve("classification.db"), 5000, executor, null,
+            (databasePath, timeout) -> plan.connection(),
+            TimeUnit.MILLISECONDS.toNanos(100), TimeUnit.MILLISECONDS.toNanos(100));
+        db.initialize(); // executor submission 0
+
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
+        CompletableFuture<Integer> blocker = db.submit(() -> { // submission 1
+            releaseBlocker.await();
+            return 1;
+        });
+        executor.pauseAtSubmission = 2;
+        AtomicBoolean queuedRan = new AtomicBoolean();
+        CompletableFuture<Integer> queued = db.submit(() -> { // submission 2
+            queuedRan.set(true);
+            return 2;
+        });
+
+        releaseBlocker.countDown();
+        assertTrue(executor.atPause.await(2, TimeUnit.SECONDS),
+            "writer should be parked before the queued task starts");
+        assertEquals(1, blocker.get(2, TimeUnit.SECONDS));
+
+        db.shutdown();
+
+        assertTrue(queued.isDone(), "classified queued future must be terminal at shutdown return");
+        CompletionException queuedFailure =
+            assertThrows(CompletionException.class, queued::join);
+        assertInstanceOf(DatabaseManager.OperationCancelledException.class,
+            queuedFailure.getCause());
+        assertFalse(queuedRan.get());
+
+        executor.resume.countDown();
+        assertTrue(sentinelClosed.await(2, TimeUnit.SECONDS),
+            "sentinel should run after the parked wrapper is released");
+        assertTrue(plan.closed.get());
+        assertFalse(queuedRan.get(), "cancelled queued operation must never execute");
+    }
+
+    @Test
+    void indeterminateOutcomeIsUnchangedWhenOperationLaterFinishes() throws Exception {
+        JdbcPlan plan = new JdbcPlan();
+        DatabaseManager db = testDatabase(
+            tempDir.resolve("indeterminate-later.db"), plan, 50, 100);
+        db.initialize();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch sentinelClosed = new CountDownLatch(1);
+        plan.closedLatch = sentinelClosed;
+
+        CompletableFuture<Integer> accepted = db.submit(() -> {
+            started.countDown();
+            while (true) {
+                try {
+                    release.await();
+                    return 7;
+                } catch (InterruptedException ignored) {
+                    // Deliberately ignores interruption.
+                }
+            }
+        });
+        assertTrue(started.await(1, TimeUnit.SECONDS));
+
+        db.shutdown();
+        assertTrue(accepted.isDone());
+        assertNotNull(db.cleanupFailure(),
+            "cleanup failure must be reported when the writer outlives the deadlines");
+        assertFalse(plan.closed.get());
+        CompletionException before = assertThrows(CompletionException.class, accepted::join);
+        assertInstanceOf(DatabaseManager.OperationIndeterminateException.class, before.getCause());
+
+        release.countDown();
+        assertTrue(sentinelClosed.await(2, TimeUnit.SECONDS));
+
+        // The operation has now finished (and may have committed), but the
+        // already-reported indeterminate outcome must not change to success.
+        CompletionException after = assertThrows(CompletionException.class, accepted::join);
+        assertInstanceOf(DatabaseManager.OperationIndeterminateException.class, after.getCause());
+        assertTrue(accepted.isCompletedExceptionally());
+    }
+
     private DatabaseManager testDatabase(
         Path path, JdbcPlan plan, long gracefulNanos, long forcedNanos) {
         return new DatabaseManager(
@@ -417,6 +527,50 @@ class DatabaseManagerTest {
             (databasePath, timeout) -> plan.connection(),
             TimeUnit.MILLISECONDS.toNanos(gracefulNanos),
             TimeUnit.MILLISECONDS.toNanos(forcedNanos));
+    }
+
+    /**
+     * Single-thread delegating executor that parks the writer thread
+     * immediately before running one chosen submission, simulating a task
+     * that has been dequeued but whose {@code run()} has not started yet.
+     */
+    private static final class PausingExecutor extends AbstractExecutorService {
+        private final ExecutorService delegate = Executors.newSingleThreadExecutor();
+        private final AtomicInteger submissions = new AtomicInteger();
+        private final CountDownLatch atPause = new CountDownLatch(1);
+        private final CountDownLatch resume = new CountDownLatch(1);
+        private volatile int pauseAtSubmission = -1;
+
+        @Override
+        public void execute(Runnable command) {
+            int index = submissions.getAndIncrement();
+            if (index == pauseAtSubmission) {
+                delegate.execute(() -> {
+                    atPause.countDown();
+                    while (true) {
+                        try {
+                            resume.await();
+                            break;
+                        } catch (InterruptedException ignored) {
+                            // Shutdown interrupts the writer; stay parked until released.
+                        }
+                    }
+                    command.run();
+                });
+            } else {
+                delegate.execute(command);
+            }
+        }
+
+        @Override public void shutdown() { delegate.shutdown(); }
+        @Override public List<Runnable> shutdownNow() { return delegate.shutdownNow(); }
+        @Override public boolean isShutdown() { return delegate.isShutdown(); }
+        @Override public boolean isTerminated() { return delegate.isTerminated(); }
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit)
+            throws InterruptedException {
+            return delegate.awaitTermination(timeout, unit);
+        }
     }
 
     private static final class JdbcPlan {

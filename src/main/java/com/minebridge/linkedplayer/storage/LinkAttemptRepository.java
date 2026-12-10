@@ -1,11 +1,14 @@
 package com.minebridge.linkedplayer.storage;
 
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 public final class LinkAttemptRepository {
@@ -51,6 +54,11 @@ public final class LinkAttemptRepository {
                 insert.setLong(4, now.getEpochSecond());
                 insert.setLong(5, codeExpiresAt.getEpochSecond());
                 return insert.executeUpdate() == 1;
+            } catch (SQLException failure) {
+                if (isConstraintViolation(failure)) {
+                    return false;
+                }
+                throw failure;
             }
         });
     }
@@ -136,7 +144,11 @@ public final class LinkAttemptRepository {
     }
 
     private static boolean isConstraintViolation(SQLException failure) {
-        return (failure.getErrorCode() & 0xff) == 19;
+        // SQLITE_CONSTRAINT_UNIQUE = 2067. Do not mask NOT NULL, CHECK, PRIMARY KEY, or FK errors.
+        if (failure instanceof org.sqlite.SQLiteException sqliteException) {
+            return sqliteException.getResultCode().code == 2067;
+        }
+        return failure.getErrorCode() == 2067;
     }
 
     private static void expireDueAttempts(
@@ -161,6 +173,35 @@ public final class LinkAttemptRepository {
         }
     }
 
+    public CompletableFuture<ConfirmationResult> confirmByDiscord(
+        String discordId,
+        java.util.function.Supplier<Instant> nowSupplier) {
+        return database.inWriteTransaction(connection -> {
+            Instant now = nowSupplier.get();
+            String attemptId = null;
+            try (PreparedStatement findActive = connection.prepareStatement("""
+                SELECT attempt_id
+                FROM link_attempt
+                WHERE initiator_discord_id = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                findActive.setString(1, discordId);
+                try (ResultSet row = findActive.executeQuery()) {
+                    if (row.next()) {
+                        attemptId = row.getString("attempt_id");
+                    }
+                }
+            }
+            expireDueAttempts(connection, now.getEpochSecond());
+            if (attemptId == null) {
+                return mappingExists(connection, "discord_snowflake", discordId)
+                    ? ConfirmationResult.ALREADY_LINKED
+                    : ConfirmationResult.NOT_FOUND;
+            }
+            return confirmAttemptInTransaction(connection, attemptId, discordId, now);
+        });
+    }
+
     public CompletableFuture<ConfirmationResult> confirm(
         String attemptId,
         String actorDiscordId,
@@ -168,7 +209,16 @@ public final class LinkAttemptRepository {
 
         return database.inWriteTransaction(connection -> {
             expireDueAttempts(connection, now.getEpochSecond());
-            try (PreparedStatement find = connection.prepareStatement("""
+            return confirmAttemptInTransaction(connection, attemptId, actorDiscordId, now);
+        });
+    }
+
+    private ConfirmationResult confirmAttemptInTransaction(
+        Connection connection,
+        String attemptId,
+        String actorDiscordId,
+        Instant now) throws SQLException {
+        try (PreparedStatement find = connection.prepareStatement("""
                 SELECT initiator_discord_id, minecraft_uuid, state,
                        confirmation_expires_at
                 FROM link_attempt
@@ -256,10 +306,9 @@ public final class LinkAttemptRepository {
                         audit.executeUpdate();
                     }
 
-                    return ConfirmationResult.CONFIRMED;
-                }
+                return ConfirmationResult.CONFIRMED;
             }
-        });
+        }
     }
 
     private static boolean mappingExists(
@@ -298,6 +347,313 @@ public final class LinkAttemptRepository {
                 return mappingRow.next() && auditRow.next();
             }
         }
+    }
+
+    public CompletableFuture<ClaimResult> claimByDigest(
+        byte[] codeDigest,
+        String minecraftUuid,
+        String playerName,
+        Instant now,
+        Instant confirmationExpiresAt) {
+
+        return database.inWriteTransaction(connection -> {
+            if (codeDigest == null || codeDigest.length != 32) {
+                return ClaimResult.NOT_FOUND;
+            }
+            expireDueAttempts(connection, now.getEpochSecond());
+
+            String attemptId;
+            byte[] storedDigest;
+            String initiator;
+            String state;
+            long codeExpiresAt;
+            try (PreparedStatement find = connection.prepareStatement("""
+                SELECT attempt_id, initiator_discord_id, state, code_expires_at, code_digest
+                FROM link_attempt
+                WHERE code_digest = ?
+                """)) {
+                find.setBytes(1, codeDigest);
+                try (ResultSet row = find.executeQuery()) {
+                    if (!row.next()) {
+                        return ClaimResult.NOT_FOUND;
+                    }
+                    attemptId = row.getString("attempt_id");
+                    initiator = row.getString("initiator_discord_id");
+                    state = row.getString("state");
+                    codeExpiresAt = row.getLong("code_expires_at");
+                    storedDigest = row.getBytes("code_digest");
+                }
+            }
+            if (storedDigest == null || storedDigest.length != 32
+                || !MessageDigest.isEqual(storedDigest, codeDigest)) {
+                return ClaimResult.NOT_FOUND;
+            }
+            return completeClaim(connection, attemptId, initiator, state, codeExpiresAt,
+                minecraftUuid, playerName, now, confirmationExpiresAt);
+        });
+    }
+
+    private ClaimResult completeClaim(
+        Connection connection,
+        String attemptId,
+        String initiator,
+        String state,
+        long codeExpiresAt,
+        String minecraftUuid,
+        String playerName,
+        Instant now,
+        Instant confirmationExpiresAt) throws SQLException {
+        if ("EXPIRED".equals(state)) {
+            return ClaimResult.EXPIRED;
+        }
+        if (!"PENDING_CODE".equals(state)) {
+            return ClaimResult.INVALID_STATE;
+        }
+        if (codeExpiresAt < now.getEpochSecond()) {
+            return ClaimResult.EXPIRED;
+        }
+        if (mappingExists(connection, "discord_snowflake", initiator)
+            || mappingExists(connection, "minecraft_uuid", minecraftUuid)) {
+            return ClaimResult.CONFLICT;
+        }
+
+        try (PreparedStatement transition = connection.prepareStatement("""
+            UPDATE link_attempt
+            SET state = 'AWAITING_DISCORD_CONFIRMATION',
+                minecraft_uuid = ?,
+                player_name = ?,
+                claim_time = ?,
+                confirmation_expires_at = ?
+            WHERE attempt_id = ?
+              AND state = 'PENDING_CODE'
+            """)) {
+            transition.setString(1, minecraftUuid);
+            transition.setString(2, playerName);
+            transition.setLong(3, now.getEpochSecond());
+            transition.setLong(4, confirmationExpiresAt.getEpochSecond());
+            transition.setString(5, attemptId);
+            try {
+                return transition.executeUpdate() == 1
+                    ? ClaimResult.CLAIMED : ClaimResult.CONFLICT;
+            } catch (SQLException failure) {
+                if (isConstraintViolation(failure)) {
+                    return ClaimResult.CONFLICT;
+                }
+                throw failure;
+            }
+        }
+    }
+
+    public CompletableFuture<Optional<ActiveAttempt>> findActiveAttemptByDiscord(
+        String discordId,
+        Instant now) {
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT attempt_id, initiator_discord_id, minecraft_uuid, player_name,
+                       state, created_at, code_expires_at, confirmation_expires_at
+                FROM link_attempt
+                WHERE initiator_discord_id = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                statement.setString(1, discordId);
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    long codeExp = row.getLong("code_expires_at");
+                    Instant codeExpiresAt = row.wasNull() ? null : Instant.ofEpochSecond(codeExp);
+                    long confExp = row.getLong("confirmation_expires_at");
+                    Instant confirmationExpiresAt = row.wasNull() ? null : Instant.ofEpochSecond(confExp);
+                    return Optional.of(new ActiveAttempt(
+                        row.getString("attempt_id"),
+                        row.getString("initiator_discord_id"),
+                        row.getString("minecraft_uuid"),
+                        row.getString("player_name"),
+                        row.getString("state"),
+                        Instant.ofEpochSecond(row.getLong("created_at")),
+                        codeExpiresAt,
+                        confirmationExpiresAt));
+                }
+            }
+        });
+    }
+
+    public CompletableFuture<Optional<PermanentLink>> findLinkByDiscord(String discordId) {
+        return findLinkByColumn("discord_snowflake", discordId);
+    }
+
+    public CompletableFuture<Optional<PermanentLink>> findLinkByUuid(String minecraftUuid) {
+        return findLinkByColumn("minecraft_uuid", minecraftUuid);
+    }
+
+    private CompletableFuture<Optional<PermanentLink>> findLinkByColumn(String column, String value) {
+        return database.inWriteTransaction(connection -> {
+            String sql = "SELECT discord_snowflake, minecraft_uuid, linked_at FROM permanent_links WHERE " + column + " = ?";
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, value);
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(new PermanentLink(
+                        row.getString("discord_snowflake"),
+                        row.getString("minecraft_uuid"),
+                        Instant.ofEpochSecond(row.getLong("linked_at"))));
+                }
+            }
+        });
+    }
+
+    public CompletableFuture<Integer> cancelActiveForDiscord(String discordId, Instant now) {
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE link_attempt
+                SET state = 'CANCELLED'
+                WHERE initiator_discord_id = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                statement.setString(1, discordId);
+                return statement.executeUpdate();
+            }
+        });
+    }
+
+    public CompletableFuture<Integer> cancelActiveForUuid(String minecraftUuid, Instant now) {
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE link_attempt
+                SET state = 'CANCELLED'
+                WHERE minecraft_uuid = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                statement.setString(1, minecraftUuid);
+                return statement.executeUpdate();
+            }
+        });
+    }
+
+    public CompletableFuture<UnlinkResult> unlinkByDiscord(
+        String discordId,
+        String actorType,
+        String actorId,
+        String reason,
+        Instant now) {
+        return unlinkByColumn("discord_snowflake", discordId, actorType, actorId, reason, now);
+    }
+
+    public CompletableFuture<UnlinkResult> unlinkByUuid(
+        String minecraftUuid,
+        String actorType,
+        String actorId,
+        String reason,
+        Instant now) {
+        return unlinkByColumn("minecraft_uuid", minecraftUuid, actorType, actorId, reason, now);
+    }
+
+    private CompletableFuture<UnlinkResult> unlinkByColumn(
+        String column,
+        String value,
+        String actorType,
+        String actorId,
+        String reason,
+        Instant now) {
+        return database.inWriteTransaction(connection -> {
+            String discordId = null;
+            String minecraftUuid = null;
+            String selectSql = "SELECT discord_snowflake, minecraft_uuid FROM permanent_links WHERE " + column + " = ?";
+            try (PreparedStatement find = connection.prepareStatement(selectSql)) {
+                find.setString(1, value);
+                try (ResultSet row = find.executeQuery()) {
+                    if (row.next()) {
+                        discordId = row.getString("discord_snowflake");
+                        minecraftUuid = row.getString("minecraft_uuid");
+                    }
+                }
+            }
+
+            if (discordId == null) {
+                String cancelColumn = "discord_snowflake".equals(column)
+                    ? "initiator_discord_id" : "minecraft_uuid";
+                int cancelled;
+                try (PreparedStatement cancel = connection.prepareStatement("""
+                    UPDATE link_attempt
+                    SET state = 'CANCELLED'
+                    WHERE %s = ?
+                      AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                    """.formatted(cancelColumn))) {
+                    cancel.setString(1, value);
+                    cancelled = cancel.executeUpdate();
+                }
+                return cancelled > 0
+                    ? UnlinkResult.CANCELLED_ACTIVE_ONLY
+                    : UnlinkResult.NOT_LINKED;
+            }
+
+            try (PreparedStatement delete = connection.prepareStatement("""
+                DELETE FROM permanent_links
+                WHERE discord_snowflake = ?
+                  AND minecraft_uuid = ?
+                """)) {
+                delete.setString(1, discordId);
+                delete.setString(2, minecraftUuid);
+                if (delete.executeUpdate() != 1) {
+                    return UnlinkResult.NOT_LINKED;
+                }
+            }
+
+            try (PreparedStatement cancel = connection.prepareStatement("""
+                UPDATE link_attempt
+                SET state = 'CANCELLED'
+                WHERE (initiator_discord_id = ? OR minecraft_uuid = ?)
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                cancel.setString(1, discordId);
+                cancel.setString(2, minecraftUuid);
+                cancel.executeUpdate();
+            }
+
+            try (PreparedStatement audit = connection.prepareStatement("""
+                INSERT INTO unlink_audit (
+                    audit_id, discord_snowflake, minecraft_uuid,
+                    actor_type, actor_id, unlinked_at, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """)) {
+                audit.setString(1, UUID.randomUUID().toString());
+                audit.setString(2, discordId);
+                audit.setString(3, minecraftUuid);
+                audit.setString(4, actorType);
+                audit.setString(5, actorId);
+                audit.setLong(6, now.getEpochSecond());
+                audit.setString(7, reason);
+                audit.executeUpdate();
+            }
+
+            return UnlinkResult.UNLINKED;
+        });
+    }
+
+    public record PermanentLink(String discordSnowflake, String minecraftUuid, Instant linkedAt) {
+    }
+
+    public record ActiveAttempt(
+        String attemptId,
+        String initiatorDiscordId,
+        String minecraftUuid,
+        String playerName,
+        String state,
+        Instant createdAt,
+        Instant codeExpiresAt,
+        Instant confirmationExpiresAt
+    ) {
+    }
+
+    public enum UnlinkResult {
+        UNLINKED,
+        CANCELLED_ACTIVE_ONLY,
+        NOT_LINKED
     }
 
     public enum ConfirmationResult {

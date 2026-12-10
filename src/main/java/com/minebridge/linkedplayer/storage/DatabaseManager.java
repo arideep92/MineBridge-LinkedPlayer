@@ -9,6 +9,8 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +31,9 @@ public final class DatabaseManager implements Closeable {
     private final AtomicBoolean closeSentinelRan = new AtomicBoolean();
     private final AtomicBoolean initializationStarted = new AtomicBoolean();
     private final AtomicReference<Throwable> poisoned = new AtomicReference<>();
+    // Guarded by admissionGate. Once shutdown classification has run under the
+    // gate, no WriterTask may transition NEW -> RUNNING (see WriterTask.run()).
+    private boolean taskClassificationComplete;
     private final Path databasePath;
     private final ExecutorService writerExecutor;
     private final int busyTimeoutMillis;
@@ -41,7 +46,7 @@ public final class DatabaseManager implements Closeable {
 
     public DatabaseManager(Path databasePath) {
         this(databasePath, 5000, Executors.newSingleThreadExecutor(runnable ->
-            Thread.ofPlatform().name("minebridge-linkedplayer-db").unstarted(runnable)),
+            Thread.ofPlatform().name("minebridge-linkedplayer-db").daemon(true).unstarted(runnable)),
             null, null, TimeUnit.SECONDS.toNanos(5), TimeUnit.SECONDS.toNanos(2));
     }
 
@@ -233,38 +238,96 @@ public final class DatabaseManager implements Closeable {
         throw new Exception(failure);
     }
 
+    private static final int CURRENT_SCHEMA_VERSION = 2;
+
     private static void executeSchema(Connection db) throws SQLException {
+        boolean previousAutoCommit = db.getAutoCommit();
+        if (previousAutoCommit) {
+            db.setAutoCommit(false);
+        }
         try (Statement statement = db.createStatement()) {
             statement.execute("PRAGMA foreign_keys = ON");
-            statement.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS permanent_links (
-                    discord_snowflake TEXT PRIMARY KEY,
-                    minecraft_uuid TEXT NOT NULL UNIQUE,
-                    linked_at INTEGER NOT NULL
-                )
-                """);
-            statement.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS link_attempt (
-                    attempt_id TEXT PRIMARY KEY,
-                    initiator_discord_id TEXT NOT NULL,
-                    minecraft_uuid TEXT,
-                    player_name TEXT,
-                    code_digest BLOB NOT NULL UNIQUE CHECK (length(code_digest) = 32),
-                    state TEXT NOT NULL CHECK (
-                        state IN (
-                            'PENDING_CODE',
-                            'AWAITING_DISCORD_CONFIRMATION',
-                            'LINKED',
-                            'CANCELLED',
-                            'EXPIRED'
-                        )
-                    ),
-                    created_at INTEGER NOT NULL,
-                    code_expires_at INTEGER,
-                    claim_time INTEGER,
-                    confirmation_expires_at INTEGER
-                )
-                """);
+            int userVersion;
+            try (var rs = statement.executeQuery("PRAGMA user_version")) {
+                userVersion = (rs != null && rs.next()) ? rs.getInt(1) : 0;
+            }
+            if (userVersion > CURRENT_SCHEMA_VERSION) {
+                throw new SQLException(
+                    "Unsupported future database schema version: " + userVersion
+                        + " (max supported: " + CURRENT_SCHEMA_VERSION + ")");
+            }
+            if (userVersion < 1) {
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS permanent_links (
+                        discord_snowflake TEXT PRIMARY KEY,
+                        minecraft_uuid TEXT NOT NULL UNIQUE,
+                        linked_at INTEGER NOT NULL
+                    )
+                    """);
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS link_attempt (
+                        attempt_id TEXT PRIMARY KEY,
+                        initiator_discord_id TEXT NOT NULL,
+                        minecraft_uuid TEXT,
+                        player_name TEXT,
+                        code_digest BLOB NOT NULL UNIQUE CHECK (length(code_digest) = 32),
+                        state TEXT NOT NULL CHECK (
+                            state IN (
+                                'PENDING_CODE',
+                                'AWAITING_DISCORD_CONFIRMATION',
+                                'LINKED',
+                                'CANCELLED',
+                                'EXPIRED'
+                            )
+                        ),
+                        created_at INTEGER NOT NULL,
+                        code_expires_at INTEGER,
+                        claim_time INTEGER,
+                        confirmation_expires_at INTEGER
+                    )
+                    """);
+                statement.executeUpdate("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_discord
+                    ON link_attempt(initiator_discord_id)
+                    WHERE state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                    """);
+                statement.executeUpdate("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS one_active_claim_per_minecraft_uuid
+                    ON link_attempt(minecraft_uuid)
+                    WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
+                      AND minecraft_uuid IS NOT NULL
+                    """);
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS pending_code_expiry
+                    ON link_attempt(code_expires_at)
+                    WHERE state = 'PENDING_CODE'
+                    """);
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS confirmation_expiry
+                    ON link_attempt(confirmation_expires_at)
+                    WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
+                    """);
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS confirmation_audit (
+                        attempt_id TEXT PRIMARY KEY,
+                        discord_snowflake TEXT NOT NULL,
+                        minecraft_uuid TEXT NOT NULL,
+                        confirmed_at INTEGER NOT NULL
+                    )
+                    """);
+            } else {
+                for (String requiredTable : new String[] {
+                    "permanent_links", "link_attempt", "confirmation_audit"
+                }) {
+                    if (!tableExists(statement, requiredTable)) {
+                        throw new SQLException(
+                            "Database schema version " + userVersion
+                                + " is missing required table: " + requiredTable);
+                    }
+                }
+            }
+            // Non-destructive repair: recreate any missing required indexes
+            // (e.g. dropped on a version >= 1 database) without touching tables or data.
             statement.executeUpdate("""
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_discord
                 ON link_attempt(initiator_discord_id)
@@ -286,14 +349,51 @@ public final class DatabaseManager implements Closeable {
                 ON link_attempt(confirmation_expires_at)
                 WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
                 """);
-            statement.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS confirmation_audit (
-                    attempt_id TEXT PRIMARY KEY,
-                    discord_snowflake TEXT NOT NULL,
-                    minecraft_uuid TEXT NOT NULL,
-                    confirmed_at INTEGER NOT NULL
-                )
-                """);
+            if (userVersion < 2 || !tableExists(statement, "unlink_audit")) {
+                statement.executeUpdate("""
+                    CREATE TABLE unlink_audit (
+                        audit_id TEXT PRIMARY KEY,
+                        discord_snowflake TEXT NOT NULL,
+                        minecraft_uuid TEXT NOT NULL,
+                        actor_type TEXT NOT NULL,
+                        actor_id TEXT,
+                        unlinked_at INTEGER NOT NULL,
+                        reason TEXT
+                    )
+                    """);
+            }
+            if (userVersion != CURRENT_SCHEMA_VERSION) {
+                statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
+            }
+            if (previousAutoCommit) {
+                db.commit();
+            }
+        } catch (Throwable failure) {
+            if (previousAutoCommit) {
+                try {
+                    db.rollback();
+                } catch (Throwable rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                }
+            }
+            if (failure instanceof SQLException sqlException) {
+                throw sqlException;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new SQLException("Schema migration failed", failure);
+        } finally {
+            if (previousAutoCommit) {
+                db.setAutoCommit(previousAutoCommit);
+            }
+        }
+    }
+
+    private static boolean tableExists(Statement statement, String tableName) throws SQLException {
+        try (var rs = statement.executeQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '" + tableName + "'")) {
+            return rs == null || rs.next();
         }
     }
 
@@ -323,7 +423,6 @@ public final class DatabaseManager implements Closeable {
         boolean terminationReached = awaitUntil(gracefulDeadline);
 
         if (!terminationReached) {
-            cancelNotStartedTasks();
             Thread thread = writerThread;
             if (thread != null) {
                 thread.interrupt();
@@ -332,11 +431,14 @@ public final class DatabaseManager implements Closeable {
         }
 
         if (!terminationReached) {
-            markRunningTasksIndeterminate();
+            classifyAcceptedTasks();
             recordCleanupFailure(new IllegalStateException(
                 "Database writer did not terminate before the shutdown deadline; "
-                    + "outstanding operation outcomes are indeterminate and the "
-                    + "connection was not closed"));
+                    + "queued operation outcomes are cancelled, running operation "
+                    + "outcomes are indeterminate and may commit if the operation "
+                    + "eventually finishes, and the connection was not closed by "
+                    + "shutdown; the queued close sentinel will close it only if "
+                    + "the writer thread eventually exits"));
         }
         if (!closeSentinelRan.get()) {
             recordCleanupFailure(new IllegalStateException(
@@ -374,15 +476,44 @@ public final class DatabaseManager implements Closeable {
 
     private final AtomicBoolean shutdownInterrupted = new AtomicBoolean();
 
-    private void cancelNotStartedTasks() {
-        for (WriterTask<?> task : acceptedTasks) {
-            task.cancelIfNotStarted();
+    /**
+     * Atomically classifies every accepted task under the admission gate, the
+     * same gate {@link WriterTask#run()} must hold to transition NEW -&gt; RUNNING.
+     * After this method returns, no queued task can start: classification has
+     * either cancelled every NEW task (so its CAS in {@code run()} must fail)
+     * or completes it as cancelled in {@code run()} itself via
+     * {@code taskClassificationComplete}. Futures are completed after the gate
+     * is released so dependent callbacks never run while the gate is held; the
+     * state transitions themselves are decided atomically under the gate.
+     */
+    private void classifyAcceptedTasks() {
+        List<WriterTask<?>> cancelled = new ArrayList<>();
+        List<WriterTask<?>> indeterminate = new ArrayList<>();
+        admissionGate.lock();
+        try {
+            taskClassificationComplete = true;
+            for (WriterTask<?> task : acceptedTasks) {
+                int state = task.state.get();
+                if (state == WriterTask.NEW && !task.result.isDone()
+                    && task.state.compareAndSet(WriterTask.NEW, WriterTask.CANCELLED)) {
+                    cancelled.add(task);
+                } else if (state == WriterTask.RUNNING && !task.result.isDone()) {
+                    indeterminate.add(task);
+                }
+            }
+            acceptedTasks.removeAll(cancelled);
+            acceptedTasks.removeAll(indeterminate);
+        } finally {
+            admissionGate.unlock();
         }
-    }
-
-    private void markRunningTasksIndeterminate() {
-        for (WriterTask<?> task : acceptedTasks) {
-            task.markIndeterminate();
+        for (WriterTask<?> task : cancelled) {
+            task.result.completeExceptionally(new OperationCancelledException(
+                "Writer operation had not started when shutdown classified accepted tasks"));
+        }
+        for (WriterTask<?> task : indeterminate) {
+            task.result.completeExceptionally(new OperationIndeterminateException(
+                "Writer operation was still running at the shutdown deadline; its "
+                    + "outcome is indeterminate and it may commit if it eventually finishes"));
         }
     }
 
@@ -524,12 +655,29 @@ public final class DatabaseManager implements Closeable {
 
         @Override
         public void run() {
-            if (result.isDone() && state.compareAndSet(NEW, CANCELLED)) {
-                acceptedTasks.remove(this);
-                return;
+            // The NEW -> RUNNING transition is taken under admissionGate, the
+            // same gate shutdown classification holds while cancelling NEW
+            // tasks. The two are therefore mutually exclusive: a task either
+            // starts (and is classified RUNNING/indeterminate if it overruns)
+            // or is cancelled first and never executes.
+            boolean classifiedCancelled = false;
+            admissionGate.lock();
+            try {
+                if (taskClassificationComplete
+                    && state.compareAndSet(NEW, CANCELLED)) {
+                    classifiedCancelled = true;
+                    acceptedTasks.remove(this);
+                } else if (!state.compareAndSet(NEW, RUNNING)) {
+                    // Caller-cancelled or shutdown-classified: never execute.
+                    acceptedTasks.remove(this);
+                    return;
+                }
+            } finally {
+                admissionGate.unlock();
             }
-            if (!state.compareAndSet(NEW, RUNNING)) {
-                acceptedTasks.remove(this);
+            if (classifiedCancelled) {
+                result.completeExceptionally(new OperationCancelledException(
+                    "Writer operation had not started when shutdown classified accepted tasks"));
                 return;
             }
             try {
@@ -540,23 +688,6 @@ public final class DatabaseManager implements Closeable {
             } finally {
                 state.set(DONE);
                 acceptedTasks.remove(this);
-            }
-        }
-
-        private void cancelIfNotStarted() {
-            if (result.isDone()) {
-                return;
-            }
-            if (state.compareAndSet(NEW, CANCELLED)) {
-                result.completeExceptionally(new OperationCancelledException(
-                    "Writer operation had not started when shutdown escalated"));
-            }
-        }
-
-        private void markIndeterminate() {
-            if (state.get() == RUNNING && !result.isDone()) {
-                result.completeExceptionally(new OperationIndeterminateException(
-                    "Writer operation was still running at the shutdown deadline"));
             }
         }
 

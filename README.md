@@ -34,19 +34,33 @@ MineBridge Core 1.5.0 source was inspected: `MineBridgePlugin.onEnable()` calls
 `CommandSubsystem.enableExtensions()`, and `CoreShutdownCoordinator` closes
 admission, drains handlers against a shared five-second deadline, detaches and
 best-effort cancels stragglers, then invokes enabled extension disable callbacks.
-When bootstrap is available, this plugin starts and attaches its runtime before
-registering the extension during `onLoad()`, so Core cannot enable an
-uninitialized runtime. The extension also records callbacks that arrive before
-attachment for order-independent lifecycle handling. Without bootstrap, no
-extension is registered and runtime startup falls back to Bukkit `onEnable()`.
-Bukkit disable does not shut down a runtime whose Core extension has enabled.
-Revalidate this behavior against the deployed Core release.
+When bootstrap is available, this plugin starts its runtime, creates exactly
+one extension instance, attaches the runtime to that instance, and registers
+that same instance during `onLoad()`, so Core cannot enable an uninitialized
+runtime and Core enable/disable callbacks reach the attached runtime. The
+extension also records callbacks that arrive before attachment for
+order-independent lifecycle handling. Without bootstrap, no extension is
+registered and runtime startup falls back to Bukkit `onEnable()`; Bukkit
+disable then shuts the runtime down directly. Bukkit disable does not shut
+down a runtime whose Core extension has enabled — Core's disable callback
+does. Revalidate this behavior against the deployed Core release.
 
 Database shutdown waits up to five seconds gracefully and then allows two
-additional seconds after interrupting the writer. Java cannot forcibly stop a
-task that ignores interruption. Its future is completed with an indeterminate
-outcome, and SQLite is left open until the writer exits and the queued close
-sentinel can safely run.
+additional seconds after interrupting the writer. Task-start transitions and
+shutdown task classification are mutually exclusive under one gate: after
+classification, no previously queued task can start. Queued tasks are
+completed as cancelled and never execute; a running task is completed with an
+indeterminate outcome. An indeterminate operation may still commit if it
+eventually finishes after shutdown returns — its already-reported future
+outcome does not change. Java cannot forcibly stop a task that ignores
+interruption, so the JDBC connection is not closed cross-thread: the queued
+close sentinel (never drained by `shutdownNow()`, which is not used) closes
+it on the writer thread if and when the writer exits. Connection closure is
+therefore **not guaranteed** if the writer never exits; shutdown records a
+cleanup failure in that case. To keep a permanently stuck operation from
+blocking JVM exit forever, the writer thread is a daemon thread — the
+trade-off is that a stuck writer also means the sentinel may never run and
+the WAL/connection resources are abandoned at process exit.
 
 ## HMAC secret file
 
@@ -76,3 +90,14 @@ UUIDs. Supporting such servers requires:
 - Correct isolation against direct backend access and proxy spoofing.
 
 Disabling online-mode enforcement alone is not safe.
+
+## Why `link_attempt` has no `failed_claims` column
+
+Code redemption looks up attempts solely by HMAC-SHA256 digest of the
+user-supplied code. An unknown or mistyped digest cannot reliably identify a
+specific `link_attempt` row, so storing a per-attempt `failed_claims` counter
+would be misleading and incomplete. Instead, brute-force protection is enforced
+intentionally via identity-scoped rate limiting (`SlidingWindowRateLimiter`),
+60-bit cryptographically random linking codes (`LinkingCodeGenerator`), and
+server-side HMAC-SHA256 digest verification. This is an intentional design
+decision, not an unfinished schema feature.

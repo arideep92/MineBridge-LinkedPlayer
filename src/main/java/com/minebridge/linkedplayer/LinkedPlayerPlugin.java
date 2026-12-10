@@ -39,7 +39,9 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
     }
 
     private void registerExtension(MineBridgeBootstrap bootstrap) {
-        extension = new LinkedPlayerExtension();
+        // Register the exact instance created in onLoad(), which already has the
+        // runtime attached. Creating a second instance here would leave the
+        // registered extension without a runtime.
         extension.register(bootstrap);
     }
 
