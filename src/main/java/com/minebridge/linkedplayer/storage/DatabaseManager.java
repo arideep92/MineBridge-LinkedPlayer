@@ -30,6 +30,8 @@ public final class DatabaseManager implements Closeable {
     private final Set<WriterTask<?>> acceptedTasks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closeSentinelRan = new AtomicBoolean();
     private final AtomicBoolean initializationStarted = new AtomicBoolean();
+    private final AtomicReference<CompletableFuture<Void>> asyncShutdownCompletion =
+        new AtomicReference<>();
     private final AtomicReference<Throwable> poisoned = new AtomicReference<>();
     // Guarded by admissionGate. Once shutdown classification has run under the
     // gate, no WriterTask may transition NEW -> RUNNING (see WriterTask.run()).
@@ -183,7 +185,15 @@ public final class DatabaseManager implements Closeable {
         try {
             db.setAutoCommit(false);
         } catch (Throwable failure) {
-            poison(failure);
+            // SQLite IMMEDIATE-mode BEGIN may fail with BUSY/LOCKED before a
+            // transaction exists, but some JDBC drivers leave their local
+            // auto-commit flag changed despite the failed BEGIN. Replace the
+            // connection before accepting another operation.
+            if (isSqliteBusyOrLocked(failure)) {
+                recoverConnectionAfterBusyBegin(db, failure);
+            } else {
+                poison(failure);
+            }
             throwAsException(failure);
         }
 
@@ -226,6 +236,50 @@ public final class DatabaseManager implements Closeable {
 
     private void poison(Throwable cause) {
         poisoned.compareAndSet(null, cause);
+    }
+
+    private static boolean isSqliteBusyOrLocked(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof org.sqlite.SQLiteException sqliteFailure) {
+                int primaryCode = sqliteFailure.getResultCode().code & 0xff;
+                return primaryCode == 5 || primaryCode == 6;
+            }
+            if (cause instanceof SQLException sqlFailure) {
+                int primaryCode = sqlFailure.getErrorCode() & 0xff;
+                if (primaryCode == 5 || primaryCode == 6) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void recoverConnectionAfterBusyBegin(Connection failedConnection, Throwable failure) {
+        try {
+            failedConnection.close();
+        } catch (Throwable closeFailure) {
+            failure.addSuppressed(closeFailure);
+            poison(failure);
+            return;
+        }
+        connection = null;
+        try {
+            Connection replacement = connectionFactory.open(databasePath, busyTimeoutMillis);
+            try (Statement statement = replacement.createStatement()) {
+                statement.execute("PRAGMA busy_timeout=" + busyTimeoutMillis);
+            } catch (Throwable setupFailure) {
+                try {
+                    replacement.close();
+                } catch (Throwable closeFailure) {
+                    setupFailure.addSuppressed(closeFailure);
+                }
+                throw setupFailure;
+            }
+            connection = replacement;
+        } catch (Throwable reopenFailure) {
+            failure.addSuppressed(reopenFailure);
+            poison(failure);
+        }
     }
 
     private static void throwAsException(Throwable failure) throws Exception {
@@ -432,7 +486,7 @@ public final class DatabaseManager implements Closeable {
         }
     }
 
-    public synchronized void shutdown() {
+    private void initiateShutdown() {
         admissionGate.lock();
         try {
             if (!accepting.compareAndSet(true, false)) {
@@ -451,7 +505,53 @@ public final class DatabaseManager implements Closeable {
         } finally {
             admissionGate.unlock();
         }
+    }
 
+    public synchronized void shutdown() {
+        initiateShutdown();
+        awaitShutdown();
+    }
+
+    /**
+     * Stops accepting work immediately and waits for writer cleanup on a daemon
+     * thread, so plugin lifecycle callbacks never wait on database operations.
+     */
+    public CompletableFuture<Void> shutdownAsync() {
+        CompletableFuture<Void> existing = asyncShutdownCompletion.get();
+        if (existing != null) {
+            return existing;
+        }
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        if (!asyncShutdownCompletion.compareAndSet(null, completion)) {
+            return asyncShutdownCompletion.get();
+        }
+        initiateShutdown();
+        Thread waiter = Thread.ofPlatform().daemon(true)
+            .name("minebridge-linkedplayer-db-shutdown")
+            .unstarted(() -> {
+                try {
+                    awaitShutdown();
+                    Throwable failure = cleanupFailure();
+                    if (failure == null) {
+                        completion.complete(null);
+                    } else {
+                        completion.completeExceptionally(failure);
+                    }
+                } catch (Throwable failure) {
+                    recordCleanupFailure(failure);
+                    completion.completeExceptionally(failure);
+                }
+            });
+        try {
+            waiter.start();
+        } catch (RuntimeException startFailure) {
+            recordCleanupFailure(startFailure);
+            completion.completeExceptionally(startFailure);
+        }
+        return completion;
+    }
+
+    private synchronized void awaitShutdown() {
         long startedAt = System.nanoTime();
         long gracefulDeadline = startedAt + gracefulShutdownNanos;
         long finalDeadline = gracefulDeadline + forcedShutdownNanos;

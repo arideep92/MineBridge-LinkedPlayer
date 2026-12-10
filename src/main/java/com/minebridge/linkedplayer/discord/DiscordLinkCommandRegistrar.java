@@ -1,12 +1,15 @@
 package com.minebridge.linkedplayer.discord;
 
 import com.minebridge.api.command.AcknowledgementState;
+import com.minebridge.api.command.AckDeadlineState;
 import com.minebridge.api.command.CommandOption;
 import com.minebridge.api.command.CommandOptionType;
 import com.minebridge.api.command.CommandReply;
 import com.minebridge.api.command.CommandScope;
 import com.minebridge.api.command.DiscordPermissions;
 import com.minebridge.api.command.InteractionContext;
+import com.minebridge.api.command.InteractionDeliveryException;
+import com.minebridge.api.command.InteractionFailureReason;
 import com.minebridge.api.command.InteractionResponder;
 import com.minebridge.api.command.IntegrationType;
 import com.minebridge.api.command.ResponseVisibility;
@@ -34,6 +37,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.logging.Level;
@@ -407,40 +412,59 @@ public final class DiscordLinkCommandRegistrar {
         String prefix,
         java.util.function.BiFunction<String, String, CompletableFuture<Reply>> action) {
         ComponentResponder responder = context.getResponder();
-        if (!isFreshInteraction(responder)) {
+        if (!canStartInitialAck(responder, "button")) {
             return CompletableFuture.completedFuture(null);
         }
+        CompletionStage<Void> acknowledgement;
+        try {
+            acknowledgement = responder.deferEdit();
+        } catch (IllegalStateException alreadyAcknowledged) {
+            logger.log(Level.FINE, "Discord button initial acknowledgement was already claimed");
+            return CompletableFuture.completedFuture(null);
+        } catch (RuntimeException failure) {
+            logUnexpected("button initial acknowledgement invocation failed", failure);
+            return CompletableFuture.failedFuture(failure);
+        }
+        return acknowledgement.handle((ignored, failure) -> failure)
+            .thenCompose(failure -> failure == null
+                ? continueButton(context, responder, prefix, action)
+                : recoverInitialAckFailure(responder, "button", failure));
+    }
+
+    private CompletionStage<Void> continueButton(
+        ButtonInteractionContext context,
+        ComponentResponder responder,
+        String prefix,
+        java.util.function.BiFunction<String, String, CompletableFuture<Reply>> action) {
+        String discordId;
+        try {
+            discordId = Long.toString(context.getActor().user().id());
+        } catch (RuntimeException actorFailure) {
+            logUnexpected("Could not resolve Discord button actor", actorFailure);
+            return editAfterOperationFailure(responder, "button", null, actorFailure);
+        }
         String componentId = context.getComponentId();
-        String discordId = Long.toString(context.getActor().user().id());
         String attemptId = componentId != null && componentId.startsWith(prefix)
             ? componentId.substring(prefix.length()) : null;
         if (attemptId == null || !isUuid(attemptId)) {
-            return safelyEdit(responder, new Reply(
+            return editReply(responder, "button", discordId, new Reply(
                 "This button is no longer valid. Start again with `/linkedplayer link` in Minecraft.",
                 List.of()));
         }
         if (!activeCheck.getAsBoolean()) {
-            return safelyEdit(responder, new Reply(
+            return editReply(responder, "button", discordId, new Reply(
                 "Account linking is currently unavailable.", List.of()));
         }
+        CompletableFuture<Reply> operation;
         try {
-            return responder.deferEdit()
-                .thenCompose(ignored -> {
-                    if (!activeCheck.getAsBoolean()) {
-                        return responder.editOriginal(CommandReply.text(
-                            "Account linking is shutting down. Please try again later."));
-                    }
-                    return action.apply(attemptId, discordId)
-                        .thenCompose(reply -> responder.editOriginal(toReply(reply)));
-                })
-                .exceptionallyCompose(failure -> {
-                    logger.log(Level.WARNING, "Discord button interaction failed", failure);
-                    return bestEffortEdit(responder, GENERIC_ERROR);
-                });
-        } catch (IllegalStateException alreadyAcknowledged) {
-            logger.log(Level.FINE, "Button interaction already acknowledged", alreadyAcknowledged);
-            return CompletableFuture.completedFuture(null);
+            operation = action.apply(attemptId, discordId);
+        } catch (RuntimeException failure) {
+            return editAfterOperationFailure(responder, "button", discordId, failure);
         }
+        return operation.handle((reply, failure) -> failure == null
+                ? editReply(responder, "button", discordId, reply)
+                : editAfterOperationFailure(responder, "button", discordId, failure))
+            .thenCompose(stage -> stage);
     }
 
     // --- Shared helpers ---
@@ -492,16 +516,32 @@ public final class DiscordLinkCommandRegistrar {
         SlashCommandContext context,
         java.util.function.BiFunction<String, String, CompletableFuture<Reply>> action) {
         InteractionResponder responder = context.getResponder();
-        if (!isFreshInteraction(responder)) {
+        if (!canStartInitialAck(responder, "/link")) {
             return CompletableFuture.completedFuture(null);
         }
+        CompletionStage<Void> acknowledgement;
+        try {
+            acknowledgement = responder.deferReply(ResponseVisibility.EPHEMERAL);
+        } catch (IllegalStateException alreadyAcknowledged) {
+            logger.log(Level.FINE, "Discord slash initial acknowledgement was already claimed");
+            return CompletableFuture.completedFuture(null);
+        } catch (RuntimeException failure) {
+            logUnexpected("Discord /link initial acknowledgement invocation failed", failure);
+            return CompletableFuture.failedFuture(failure);
+        }
+        return acknowledgement.handle((ignored, failure) -> failure)
+            .thenCompose(failure -> failure == null
+                ? continueSlash(context, responder, action)
+                : recoverInitialAckFailure(responder, "/link", failure));
+    }
+
+    private CompletionStage<Void> continueSlash(
+        SlashCommandContext context,
+        InteractionResponder responder,
+        java.util.function.BiFunction<String, String, CompletableFuture<Reply>> action) {
         if (!activeCheck.getAsBoolean()) {
-            try {
-                return responder.reply(CommandReply.text("Account linking is currently unavailable."),
-                    ResponseVisibility.EPHEMERAL);
-            } catch (IllegalStateException alreadyAcknowledged) {
-                return CompletableFuture.completedFuture(null);
-            }
+            return editReply(responder, "/link", null,
+                new Reply("Account linking is shutting down. Please try again later.", List.of()));
         }
         String discordId;
         String username;
@@ -509,67 +549,128 @@ public final class DiscordLinkCommandRegistrar {
             discordId = Long.toString(context.getActor().user().id());
             username = context.getActor().user().username();
         } catch (RuntimeException actorFailure) {
-            logger.log(Level.WARNING, "Could not resolve Discord actor", actorFailure);
-            try {
-                return responder.reply(CommandReply.text(GENERIC_ERROR),
-                    ResponseVisibility.EPHEMERAL);
-            } catch (IllegalStateException alreadyAcknowledged) {
-                return CompletableFuture.completedFuture(null);
-            }
+            logUnexpected("Could not resolve Discord slash actor", actorFailure);
+            return editAfterOperationFailure(responder, "/link", null, actorFailure);
         }
+        CompletableFuture<Reply> operation;
         try {
-            return responder.deferReply(ResponseVisibility.EPHEMERAL)
-                .thenCompose(ignored -> {
-                    if (!activeCheck.getAsBoolean()) {
-                        return responder.editOriginal(CommandReply.text(
-                            "Account linking is shutting down. Please try again later."));
-                    }
-                    return action.apply(discordId, username)
-                        .thenCompose(reply -> responder.editOriginal(toReply(reply)));
-                })
-                .exceptionallyCompose(failure -> {
-                    logger.log(Level.WARNING, "Discord /link command failed", failure);
-                    return bestEffortEdit(responder, GENERIC_ERROR);
-                });
-        } catch (IllegalStateException alreadyAcknowledged) {
-            logger.log(Level.FINE, "Slash interaction already acknowledged", alreadyAcknowledged);
-            return CompletableFuture.completedFuture(null);
+            operation = action.apply(discordId, username);
+        } catch (RuntimeException failure) {
+            return editAfterOperationFailure(responder, "/link", discordId, failure);
         }
+        return operation.handle((reply, failure) -> failure == null
+                ? editReply(responder, "/link", discordId, reply)
+                : editAfterOperationFailure(responder, "/link", discordId, failure))
+            .thenCompose(stage -> stage);
     }
 
-    private static boolean isFreshInteraction(InteractionResponder responder) {
+    private boolean canStartInitialAck(InteractionResponder responder, String operation) {
         AcknowledgementState state = responder.getAcknowledgementState();
-        if (state != null && state != AcknowledgementState.PENDING) {
+        AckDeadlineState deadline = responder.getAckDeadlineState();
+        TokenState token = responder.getTokenState();
+        if (token == TokenState.DISCORD_EXPIRED || token == TokenState.LOCALLY_EXPIRED) {
+            logger.warning("Discord interaction is expired; initial acknowledgement not attempted"
+                + " [operation=" + operation + ", tokenState=" + token + "]");
             return false;
         }
-        TokenState token = responder.getTokenState();
-        return token == null || token == TokenState.BEFORE_ACK || token == TokenState.ACTIVE;
+        if (deadline != AckDeadlineState.WITHIN_DEADLINE) {
+            logger.warning("Discord initial acknowledgement deadline elapsed; no response attempted"
+                + " [operation=" + operation + ", deadlineState=" + deadline + "]");
+            return false;
+        }
+        if (state == AcknowledgementState.PENDING && token == TokenState.BEFORE_ACK) {
+            return true;
+        }
+        if (state != AcknowledgementState.PENDING) {
+            logger.log(Level.FINE,
+                "Discord interaction is not pending; duplicate initial acknowledgement avoided"
+                    + " [operation=" + operation + ", acknowledgementState=" + state + "]");
+        } else {
+            logger.warning("Discord interaction token is not available for initial acknowledgement"
+                + " [operation=" + operation + ", tokenState=" + token + "]");
+        }
+        return false;
     }
 
-    private CompletionStage<Void> safelyEdit(ComponentResponder responder, Reply reply) {
+    private CompletionStage<Void> recoverInitialAckFailure(
+        InteractionResponder responder, String operation, Throwable failure) {
+        Throwable cause = unwrap(failure);
+        InteractionFailureReason reason = deliveryFailureReason(cause);
+        logDeliveryFailure(operation, null, reason, cause);
+        if (reason == InteractionFailureReason.AMBIGUOUS_TRANSPORT_FAILURE
+            && responder.getAcknowledgementState() == AcknowledgementState.UNCERTAIN
+            && responder.getTokenState() != TokenState.DISCORD_EXPIRED
+            && responder.getTokenState() != TokenState.LOCALLY_EXPIRED) {
+            return editReply(responder, operation, null,
+                new Reply(GENERIC_ERROR, List.of()));
+        }
+        return CompletableFuture.failedFuture(cause);
+    }
+
+    private CompletionStage<Void> editAfterOperationFailure(
+        InteractionResponder responder, String operation, String discordId, Throwable failure) {
+        Throwable cause = unwrap(failure);
+        logger.log(Level.WARNING,
+            "Discord interaction operation failed [operation=" + operation
+                + ", actorId=" + safeLogId(discordId) + "]", cause);
+        return editReply(responder, operation, discordId, new Reply(GENERIC_ERROR, List.of()));
+    }
+
+    private CompletionStage<Void> editReply(
+        InteractionResponder responder, String operation, String discordId, Reply reply) {
         try {
-            return responder.deferEdit()
-                .thenCompose(ignored -> responder.editOriginal(toReply(reply)))
-                .exceptionally(failure -> {
-                    logger.log(Level.FINE, "Could not edit button response", failure);
-                    return null;
-                });
-        } catch (IllegalStateException alreadyAcknowledged) {
-            return CompletableFuture.completedFuture(null);
+            return responder.editOriginal(toReply(reply)).whenComplete((ignored, failure) -> {
+                if (failure != null) {
+                    Throwable cause = unwrap(failure);
+                    logDeliveryFailure(operation, discordId,
+                        deliveryFailureReason(cause), cause);
+                }
+            });
+        } catch (RuntimeException failure) {
+            Throwable cause = unwrap(failure);
+            logDeliveryFailure(operation, discordId, deliveryFailureReason(cause), cause);
+            return CompletableFuture.failedFuture(cause);
         }
     }
 
-    private CompletionStage<Void> bestEffortEdit(InteractionResponder responder, String text) {
-        try {
-            return responder.editOriginal(CommandReply.text(text))
-                .exceptionally(failure -> {
-                    logger.log(Level.FINE, "Could not edit interaction response", failure);
-                    return null;
-                });
-        } catch (IllegalStateException failure) {
-            logger.log(Level.FINE, "Interaction no longer editable", failure);
-            return CompletableFuture.completedFuture(null);
+    private void logDeliveryFailure(
+        String operation,
+        String discordId,
+        InteractionFailureReason reason,
+        Throwable failure) {
+        String message = "Discord interaction delivery failed [operation=" + operation
+            + ", actorId=" + safeLogId(discordId) + ", classification=" + reason + "]";
+        if (reason == InteractionFailureReason.INTERACTION_EXPIRED) {
+            logger.warning(message);
+        } else {
+            logger.log(Level.WARNING, message, failure);
         }
+    }
+
+    private void logUnexpected(String message, Throwable failure) {
+        logger.log(Level.SEVERE, message, failure);
+    }
+
+    private static String safeLogId(String discordId) {
+        return discordId == null ? "unknown" : discordId;
+    }
+
+    private static InteractionFailureReason deliveryFailureReason(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InteractionDeliveryException deliveryFailure) {
+                return deliveryFailure.getReason();
+            }
+        }
+        return InteractionFailureReason.CORE_INTERNAL_ERROR;
+    }
+
+    private static Throwable unwrap(Throwable failure) {
+        Throwable cause = failure;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+            && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     /**
@@ -600,8 +701,10 @@ public final class DiscordLinkCommandRegistrar {
         try {
             auditLogger.record(new AuditEvent(AuditEvents.ADMIN_ACTION, result, discordId, null,
                 "DISCORD_SELF", discordId, detail, Instant.now()));
-        } catch (RuntimeException ignored) {
-            // Audit failures must not affect command handling.
+        } catch (RuntimeException failure) {
+            logger.log(Level.WARNING,
+                "Discord admin audit sink failed [eventType=" + AuditEvents.ADMIN_ACTION + "]",
+                failure);
         }
     }
 

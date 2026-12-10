@@ -6,6 +6,8 @@ import com.minebridge.linkedplayer.config.LinkedPlayerConfig;
 import com.minebridge.linkedplayer.runtime.LinkedPlayerRuntime;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.util.logging.Level;
+
 public final class LinkedPlayerPlugin extends JavaPlugin {
     private volatile LinkedPlayerRuntime runtime;
     private volatile LinkedPlayerExtension extension;
@@ -25,9 +27,9 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
                 if (extension != null) {
                     extension.onRuntimeStartFailed();
                 }
-                getLogger().severe(
-                    "LinkedPlayer failed to initialize before extension registration: "
-                        + startupFailure.getMessage());
+                getLogger().log(Level.SEVERE,
+                    "LinkedPlayer failed to initialize before extension registration",
+                    startupFailure);
                 if (startupFailure instanceof Error error) {
                     throw error;
                 }
@@ -59,7 +61,7 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
                         + "extension lifecycle integration remains disabled");
             }
         } catch (Exception e) {
-            getLogger().severe("LinkedPlayer failed to start: " + e.getMessage());
+            getLogger().log(Level.SEVERE, "LinkedPlayer failed to start", e);
             if (runtime != null) {
                 runtime.shutdownOnce();
             }

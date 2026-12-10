@@ -62,6 +62,63 @@ class LinkAttemptRepositoryTest {
     }
 
     @Test
+    void concurrentConfirmationCommitsOneMappingAndTreatsReplayAsIdempotent()
+        throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("concurrent-confirmation.db"))) {
+            db.initialize();
+            LinkAttemptRepository repository = new LinkAttemptRepository(db);
+            Instant now = Instant.parse("2026-12-10T00:00:00Z");
+            byte[] digest = new byte[32];
+            assertTrue(repository.createPending("attempt-concurrent-confirm", "100000000000000555",
+                digest, now, now.plusSeconds(300)).get(5, TimeUnit.SECONDS));
+            assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+                repository.claim("attempt-concurrent-confirm", digest, "uuid-confirm",
+                    "Player", now, now.plusSeconds(300)).get(5, TimeUnit.SECONDS));
+
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch start = new CountDownLatch(1);
+            var callers = Executors.newFixedThreadPool(2);
+            try {
+                var first = callers.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return repository.confirm("attempt-concurrent-confirm",
+                        "100000000000000555", now.plusSeconds(1)).get(5, TimeUnit.SECONDS);
+                });
+                var second = callers.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return repository.confirm("attempt-concurrent-confirm",
+                        "100000000000000555", now.plusSeconds(1)).get(5, TimeUnit.SECONDS);
+                });
+                assertTrue(ready.await(2, TimeUnit.SECONDS));
+                start.countDown();
+                var results = List.of(first.get(7, TimeUnit.SECONDS),
+                    second.get(7, TimeUnit.SECONDS));
+                assertEquals(1, results.stream()
+                    .filter(result -> result == LinkAttemptRepository.ConfirmationResult.CONFIRMED)
+                    .count(), results.toString());
+                assertEquals(1, results.stream()
+                    .filter(result -> result == LinkAttemptRepository.ConfirmationResult.ALREADY_LINKED)
+                    .count(), results.toString());
+                assertEquals(1, db.inWriteTransaction(connection -> {
+                    try (var query = connection.prepareStatement(
+                        "SELECT COUNT(*) FROM permanent_links WHERE discord_snowflake = ?");
+                    ) {
+                        query.setString(1, "100000000000000555");
+                        try (var row = query.executeQuery()) {
+                            row.next();
+                            return row.getInt(1);
+                        }
+                    }
+                }).get(5, TimeUnit.SECONDS));
+            } finally {
+                callers.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     void failedUniqueMappingInsertRollsBackAttemptAndAudit() throws Exception {
         DatabaseManager db = new DatabaseManager(tempDir.resolve("rollback-confirm.db"));
         db.initialize();

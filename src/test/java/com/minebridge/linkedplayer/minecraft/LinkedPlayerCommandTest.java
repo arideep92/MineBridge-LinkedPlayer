@@ -151,6 +151,32 @@ class LinkedPlayerCommandTest {
         assertFalse(spark.verify(player).authenticated());
     }
 
+    @Test
+    void authenticationProviderFailureFailsClosedAndDoesNotEscapeCommand() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("auth-provider-failure.db"))) {
+            db.initialize();
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            UUID uuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, uuid, "Steve", true);
+            PlayerAuthProvider failingProvider = new PlayerAuthProvider() {
+                @Override
+                public AuthResult verify(Player ignored) {
+                    throw new IllegalStateException("authentication provider unavailable");
+                }
+            };
+            LinkedPlayerCommand command = new LinkedPlayerCommand(
+                plugin, defaultConfig(), newService(db), failingProvider, () -> true, Runnable::run);
+
+            assertTrue(command.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "link" }));
+
+            verify(player).sendMessage(
+                "Unable to process your linking request right now. Please try again later.");
+        }
+    }
+
 
     @Test
     void linkShowsPrivateSixDigitCodeUsableInDiscord() throws Exception {
@@ -190,6 +216,35 @@ class LinkedPlayerCommandTest {
             var entered = service.enterCodeFromDiscord(code, "100000000000000555")
                 .get(5, TimeUnit.SECONDS);
             assertEquals(LinkingService.EnterCodeResult.ENTERED, entered.result());
+        }
+    }
+
+    @Test
+    void disconnectBeforePrivateCodeDeliveryCancelsTheUndeliveredAttempt() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-link-disconnect.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            UUID uuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, uuid, "Disconnecting", true);
+            when(server.getPlayer(uuid)).thenReturn(null);
+            CountDownLatch callbackFinished = new CountDownLatch(1);
+            LinkedPlayerCommand command = new LinkedPlayerCommand(
+                plugin, defaultConfig(), service, new PremiumAuthProvider(), () -> true,
+                runnable -> {
+                    runnable.run();
+                    callbackFinished.countDown();
+                });
+
+            assertTrue(command.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "link" }));
+            assertTrue(callbackFinished.await(5, TimeUnit.SECONDS));
+
+            assertEquals(LinkingService.LinkState.UNLINKED,
+                service.statusByMinecraft(uuid).get(5, TimeUnit.SECONDS).state());
+            verify(player, never()).sendMessage(anyString());
         }
     }
 

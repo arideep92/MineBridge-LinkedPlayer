@@ -100,6 +100,42 @@ class RoleSyncServiceTest {
     }
 
     @Test
+    void retryExecutorRejectionCompletesAsFailedInsteadOfLeavingOperationPending()
+        throws Exception {
+        FakeGateway gateway = new FakeGateway();
+        gateway.grantResults.add(DiscordRoleGateway.Result.failed("temporary failure"));
+        scheduler.shutdownNow();
+
+        var result = service(gateway, true, true, 1)
+            .grantOnLink("100000000000000001", "uuid").get(5, TimeUnit.SECONDS);
+
+        assertEquals(RoleSyncService.RoleSyncResult.Status.FAILED, result.status());
+        assertEquals(1, gateway.grantCalls.get());
+    }
+
+    @Test
+    void shutdownCompletesInFlightRetryWithoutReportingSuccess() throws Exception {
+        FakeGateway gateway = new FakeGateway();
+        gateway.grantResults.add(DiscordRoleGateway.Result.failed("temporary failure"));
+        ScheduledExecutorService retryScheduler = Executors.newSingleThreadScheduledExecutor();
+        RoleSyncService service = new RoleSyncService(
+            true, 111L, 222L, true, 1, 60_000,
+            gateway, AuditLogger.NOOP, Clock.systemUTC(), retryScheduler);
+        try {
+            CompletableFuture<RoleSyncService.RoleSyncResult> pending =
+                service.grantOnLink("100000000000000001", "uuid");
+            service.shutdown();
+
+            var result = pending.get(1, TimeUnit.SECONDS);
+            assertEquals(RoleSyncService.RoleSyncResult.Status.FAILED, result.status());
+            assertEquals(1, gateway.grantCalls.get());
+        } finally {
+            service.shutdown();
+            retryScheduler.shutdownNow();
+        }
+    }
+
+    @Test
     void disabledAndRemoveOnUnlinkFalseSkipGateway() throws Exception {
         FakeGateway gateway = new FakeGateway();
         assertEquals(RoleSyncService.RoleSyncResult.Status.SKIPPED_DISABLED,

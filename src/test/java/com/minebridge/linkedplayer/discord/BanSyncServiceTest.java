@@ -19,6 +19,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -43,11 +44,22 @@ class BanSyncServiceTest {
         int unbanCalls;
         Result banResult = Result.success();
         Result unbanResult = Result.success();
+        volatile CompletableFuture<Result> pendingBan;
+        final CountDownLatch banRequested = new CountDownLatch(1);
 
         @Override
         public CompletableFuture<Result> banByUuid(UUID uuid, String playerName,
                                                    String reason, String source) {
             banCalls++;
+            banRequested.countDown();
+            if (pendingBan != null) {
+                return pendingBan.thenApply(result -> {
+                    if (result.status() == Result.Status.SUCCESS) {
+                        banned.add(uuid);
+                    }
+                    return result;
+                });
+            }
             if (banResult.status() == Result.Status.SUCCESS) {
                 banned.add(uuid);
             }
@@ -159,6 +171,40 @@ class BanSyncServiceTest {
     }
 
     @Test
+    void preExistingMinecraftBanIsNeverClaimedAsExtensionOwned() throws Exception {
+        Fixture f = newFixture("ban-preexisting", true, true, true);
+        try (DatabaseManager _db = f.db()) {
+            f.gateway().banned.add(f.mcUuid());
+
+            var result = f.service().handleGuildBan(
+                new GuildBanEvent(GUILD_ID, DISCORD_ID, "duplicate event"))
+                .get(5, TimeUnit.SECONDS);
+
+            assertEquals(BanSyncService.BanSyncResult.Status.ALREADY_BANNED, result.status());
+            assertEquals(0, f.gateway().banCalls);
+            assertTrue(f.syncedBans().findActive(DISCORD_ID, f.mcUuid().toString(),
+                Long.toString(GUILD_ID)).get(5, TimeUnit.SECONDS).isEmpty());
+        }
+    }
+
+    @Test
+    void databaseFailureAfterBanTriggersCompensationAndDoesNotReportSuccess()
+        throws Exception {
+        Fixture f = newFixture("ban-persistence-failure", true, true, true);
+        f.gateway().pendingBan = new CompletableFuture<>();
+        CompletableFuture<BanSyncService.BanSyncResult> operation =
+            f.service().handleGuildBan(new GuildBanEvent(GUILD_ID, DISCORD_ID, null));
+        assertTrue(f.gateway().banRequested.await(5, TimeUnit.SECONDS));
+
+        f.db().shutdown();
+        f.gateway().pendingBan.complete(MinecraftBanGateway.Result.success());
+
+        var result = operation.get(5, TimeUnit.SECONDS);
+        assertEquals(BanSyncService.BanSyncResult.Status.FAILED, result.status());
+        assertFalse(f.gateway().banned.contains(f.mcUuid()));
+    }
+
+    @Test
     void autoUnbanOnlyRemovesExtensionOwnedBans() throws Exception {
         Fixture f = newFixture("ban-unban", true, true, true);
         try (DatabaseManager _db = f.db()) {
@@ -171,6 +217,7 @@ class BanSyncServiceTest {
             assertTrue(f.gateway().banned.contains(f.mcUuid()));
 
             // Extension-owned synced ban: removed on unban when enabled.
+            f.gateway().banned.remove(f.mcUuid());
             assertEquals(BanSyncService.BanSyncResult.Status.BANNED,
                 f.service().handleGuildBan(new GuildBanEvent(GUILD_ID, DISCORD_ID, null))
                     .get(5, TimeUnit.SECONDS).status());

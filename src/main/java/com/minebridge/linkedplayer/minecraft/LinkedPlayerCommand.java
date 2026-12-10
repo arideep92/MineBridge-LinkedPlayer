@@ -20,6 +20,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 
@@ -128,7 +129,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             player.sendMessage("You do not have permission to redeem a linking code.");
             return true;
         }
-        PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
+        PlayerAuthProvider.AuthResult auth = verifyPlayer(player, "link");
         if (!auth.authenticated()) {
             auditAuthFailure(auth.identityUuid(), "link", auth.failureReason());
             player.sendMessage(auth.failureReason());
@@ -142,18 +143,29 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         CompletableFuture<LinkingService.StartLinkResult> future =
             linkingService.startLinkingFromMinecraft(playerUuid, playerName);
         deliverAsyncResult(playerUuid, future, result -> switch (result.status()) {
-            case CREATED -> "[MineBridge] Your linking code is: " + result.rawCode() + "\n"
-                + "Send this code to the MineBridge bot in Discord DM (use /link code <code>).\n"
-                + "This code expires in " + codeExpiryMinutes() + " minutes. "
-                + "Never share it with anyone else.";
-            case CONFLICT ->
-                "Your Minecraft account is already linked, or you already have a linking code. "
-                    + "Run /linkedplayer status, or /linkedplayer unlink first.";
-            case RATE_LIMITED ->
-                "You are requesting linking codes too quickly. Please wait a moment and try again.";
-            case INVALID_IDENTITY ->
-                "Your Minecraft identity could not be verified.";
-        });
+                case CREATED -> "[MineBridge] Your linking code is: " + result.rawCode() + "\n"
+                    + "Send this code to the MineBridge bot in Discord DM (use /link code <code>).\n"
+                    + "This code expires in " + codeExpiryMinutes() + " minutes. "
+                    + "Never share it with anyone else.";
+                case CONFLICT ->
+                    "Your Minecraft account is already linked, or you already have a linking code. "
+                        + "Run /linkedplayer status, or /linkedplayer unlink first.";
+                case RATE_LIMITED ->
+                    "You are requesting linking codes too quickly. Please wait a moment and try again.";
+                case INVALID_IDENTITY ->
+                    "Your Minecraft identity could not be verified.";
+            },
+            result -> {
+                if (result.status() == LinkingService.StartLinkStatus.CREATED) {
+                    linkingService.cancelActiveByMinecraft(playerUuid).whenComplete((ignored, failure) -> {
+                        if (failure != null) {
+                            plugin.getLogger().log(Level.WARNING,
+                                "Could not cancel an undelivered linking code for UUID " + playerUuid,
+                                failure);
+                        }
+                    });
+                }
+            });
         return true;
     }
 
@@ -169,8 +181,9 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
                 uuid == null ? null : uuid.toString(),
                 "command=" + command + (reason == null ? "" : ";reason=" + reason),
                 java.time.Instant.now()));
-        } catch (RuntimeException ignored) {
-            // Audit failures must never expose information or break the command.
+        } catch (RuntimeException failure) {
+            plugin.getLogger().log(Level.WARNING,
+                "Minecraft authentication audit failed [command=" + command + "]", failure);
         }
     }
 
@@ -192,7 +205,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             return true;
         }
 
-        PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
+        PlayerAuthProvider.AuthResult auth = verifyPlayer(player, "redeem");
         if (!auth.authenticated()) {
             auditAuthFailure(auth.identityUuid(), "redeem", auth.failureReason());
             player.sendMessage(auth.failureReason());
@@ -225,7 +238,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             return true;
         }
 
-        PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
+        PlayerAuthProvider.AuthResult auth = verifyPlayer(player, "status");
         if (!auth.authenticated()) {
             auditAuthFailure(auth.identityUuid(), "status", auth.failureReason());
             player.sendMessage(auth.failureReason());
@@ -257,7 +270,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             return true;
         }
 
-        PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
+        PlayerAuthProvider.AuthResult auth = verifyPlayer(player, "unlink");
         if (!auth.authenticated()) {
             auditAuthFailure(auth.identityUuid(), "unlink", auth.failureReason());
             player.sendMessage(auth.failureReason());
@@ -302,10 +315,40 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         };
     }
 
+    private PlayerAuthProvider.AuthResult verifyPlayer(Player player, String commandName) {
+        try {
+            PlayerAuthProvider.AuthResult result =
+                Objects.requireNonNull(authProvider.verify(player), "Auth provider returned null");
+            if (!result.authenticated()
+                && (result.failureReason() == null || result.failureReason().isBlank())) {
+                return PlayerAuthProvider.AuthResult.rejected(
+                    "Your Minecraft identity could not be verified.");
+            }
+            if (result.authenticated() && result.identityUuid() == null) {
+                throw new IllegalStateException(
+                    "Authentication provider accepted a player without an identity UUID");
+            }
+            return result;
+        } catch (RuntimeException failure) {
+            plugin.getLogger().log(Level.SEVERE,
+                "Minecraft authentication provider failed [command=" + commandName + "]", failure);
+            return PlayerAuthProvider.AuthResult.rejected(GENERIC_ERROR);
+        }
+    }
+
     private <T> void deliverAsyncResult(
         UUID playerUuid,
         CompletableFuture<T> future,
         java.util.function.Function<T, String> formatter) {
+        deliverAsyncResult(playerUuid, future, formatter, ignored -> {
+        });
+    }
+
+    private <T> void deliverAsyncResult(
+        UUID playerUuid,
+        CompletableFuture<T> future,
+        java.util.function.Function<T, String> formatter,
+        Consumer<T> undeliveredResult) {
         future.whenComplete((result, failure) -> {
             if (failure != null) {
                 plugin.getLogger().log(Level.WARNING,
@@ -321,15 +364,32 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
                     }
                     Player online = plugin.getServer().getPlayer(playerUuid);
                     if (online == null || !online.isOnline()) {
+                        if (failure == null && result != null) {
+                            undeliveredResult.accept(result);
+                        }
                         return;
                     }
-                    String message = failure != null ? GENERIC_ERROR : formatter.apply(result);
-                    online.sendMessage(message);
+                    String message;
+                    try {
+                        message = failure != null ? GENERIC_ERROR : formatter.apply(result);
+                    } catch (RuntimeException formattingFailure) {
+                        plugin.getLogger().log(Level.SEVERE,
+                            "Could not format /linkedplayer response for UUID " + playerUuid,
+                            formattingFailure);
+                        message = GENERIC_ERROR;
+                    }
+                    try {
+                        online.sendMessage(message);
+                    } catch (RuntimeException deliveryFailure) {
+                        plugin.getLogger().log(Level.WARNING,
+                            "Could not deliver /linkedplayer response for UUID " + playerUuid,
+                            deliveryFailure);
+                    }
                 });
             } catch (RuntimeException schedulingFailure) {
-                // Plugin disabling during shutdown: delivery is best-effort only.
-                plugin.getLogger().log(Level.FINE,
-                    "Could not schedule /linkedplayer reply during shutdown", schedulingFailure);
+                plugin.getLogger().log(Level.WARNING,
+                    "Could not schedule /linkedplayer response for UUID " + playerUuid,
+                    schedulingFailure);
             }
         });
     }

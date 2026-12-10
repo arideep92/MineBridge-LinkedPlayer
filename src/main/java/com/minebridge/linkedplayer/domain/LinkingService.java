@@ -11,11 +11,15 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Transport-independent domain service for Minecraft-Discord account linking.
  */
 public final class LinkingService {
+    private static final Logger LOGGER = Logger.getLogger(LinkingService.class.getName());
+
     public static final Duration CODE_TTL = Duration.ofMinutes(5);
     public static final Duration CONFIRMATION_TTL = Duration.ofMinutes(5);
 
@@ -607,8 +611,9 @@ public final class LinkingService {
         try {
             auditLogger.record(new AuditEvent(eventType, result, discordId, minecraftUuid,
                 actorType, actorId, detail, clock.instant()));
-        } catch (RuntimeException ignored) {
-            // Audit logging must never break linking operations.
+        } catch (RuntimeException failure) {
+            LOGGER.log(Level.WARNING,
+                "Link audit sink failed [eventType=" + eventType + "]", failure);
         }
     }
 

@@ -88,35 +88,112 @@ public final class BanSyncService {
                         BanSyncResult.Status.NO_LINKED_ACCOUNT, "discord user is not linked"));
                 }
                 LinkingService.LinkedAccount account = link.get();
-                String reason = "You are banned from this Minecraft server.\n"
-                    + "Reason: " + BAN_REASON
-                    + "\nIf you believe this is a mistake, contact the server administration team.";
-                return banGateway.banByUuid(
-                        account.minecraftUuid(), account.playerName(), reason, BAN_SOURCE)
-                    .thenCompose(result -> switch (result.status()) {
-                        case SUCCESS -> syncedBans.recordBan(
-                                discordId, account.minecraftUuid().toString(),
-                                Long.toString(guildId), BAN_REASON, BAN_SOURCE, clock.instant())
-                            .thenApply(ignored -> {
-                                audit(AuditEvents.BAN_SYNC, AuditEvent.SUCCESS, discordId,
-                                    account.minecraftUuid().toString(), "discord-ban-sync");
-                                return new BanSyncResult(
-                                    BanSyncResult.Status.BANNED, result.detail());
+                UUID uuid = account.minecraftUuid();
+                return invokeGateway(() -> banGateway.isBannedByUuid(uuid))
+                    .thenCompose(alreadyBanned -> {
+                        if (alreadyBanned == null) {
+                            return CompletableFuture.failedFuture(
+                                new IllegalStateException("Ban gateway returned no ban status"));
+                        }
+                        if (alreadyBanned) {
+                            audit(AuditEvents.BAN_SYNC, AuditEvent.REJECTED, discordId,
+                                uuid.toString(), "pre-existing-ban-not-owned");
+                            return CompletableFuture.completedFuture(new BanSyncResult(
+                                BanSyncResult.Status.ALREADY_BANNED,
+                                "Minecraft account was already banned; ownership was not claimed"));
+                        }
+                        String reason = "You are banned from this Minecraft server.\n"
+                            + "Reason: " + BAN_REASON
+                            + "\nIf you believe this is a mistake, contact the server administration team.";
+                        return invokeGateway(() -> banGateway.banByUuid(
+                                uuid, account.playerName(), reason, BAN_SOURCE))
+                            .thenCompose(result -> switch (result.status()) {
+                                case SUCCESS -> persistBanOwnership(discordId, uuid, result.detail());
+                                case UNAVAILABLE -> {
+                                    audit(AuditEvents.BAN_SYNC, AuditEvent.UNAVAILABLE, discordId,
+                                        uuid.toString(), result.detail());
+                                    yield CompletableFuture.completedFuture(new BanSyncResult(
+                                        BanSyncResult.Status.UNAVAILABLE, result.detail()));
+                                }
+                                case FAILED -> {
+                                    audit(AuditEvents.BAN_SYNC, AuditEvent.FAILED, discordId,
+                                        uuid.toString(), result.detail());
+                                    yield CompletableFuture.completedFuture(new BanSyncResult(
+                                        BanSyncResult.Status.FAILED, result.detail()));
+                                }
                             });
-                        case UNAVAILABLE -> {
-                            audit(AuditEvents.BAN_SYNC, AuditEvent.UNAVAILABLE, discordId,
-                                account.minecraftUuid().toString(), result.detail());
-                            yield CompletableFuture.completedFuture(new BanSyncResult(
-                                BanSyncResult.Status.UNAVAILABLE, result.detail()));
-                        }
-                        case FAILED -> {
-                            audit(AuditEvents.BAN_SYNC, AuditEvent.FAILED, discordId,
-                                account.minecraftUuid().toString(), result.detail());
-                            yield CompletableFuture.completedFuture(new BanSyncResult(
-                                BanSyncResult.Status.FAILED, result.detail()));
-                        }
+                    })
+                    .exceptionally(failure -> {
+                        logOperationFailure("ban", discordId, failure);
+                        audit(AuditEvents.BAN_SYNC, AuditEvent.FAILED, discordId,
+                            uuid.toString(), "ban-sync-infrastructure-failure");
+                        return new BanSyncResult(BanSyncResult.Status.FAILED,
+                            "Ban synchronization failed; an administrator may need to review it.");
                     });
             });
+    }
+
+    private CompletableFuture<BanSyncResult> persistBanOwnership(
+        String discordId, UUID minecraftUuid, String detail) {
+        try {
+            return syncedBans.recordBan(
+                    discordId, minecraftUuid.toString(), Long.toString(guildId),
+                    BAN_REASON, BAN_SOURCE, clock.instant())
+                .thenApply(ignored -> {
+                    audit(AuditEvents.BAN_SYNC, AuditEvent.SUCCESS, discordId,
+                        minecraftUuid.toString(), "discord-ban-sync");
+                    return new BanSyncResult(BanSyncResult.Status.BANNED, detail);
+                })
+                .exceptionallyCompose(persistenceFailure ->
+                    compensateUnrecordedBan(discordId, minecraftUuid, persistenceFailure));
+        } catch (RuntimeException persistenceFailure) {
+            return compensateUnrecordedBan(discordId, minecraftUuid, persistenceFailure);
+        }
+    }
+
+    private CompletableFuture<BanSyncResult> compensateUnrecordedBan(
+        String discordId, UUID minecraftUuid, Throwable persistenceFailure) {
+        logOperationFailure("ban-ownership-persistence", discordId, persistenceFailure);
+        return invokeGateway(() -> banGateway.unbanByUuid(minecraftUuid))
+            .handle((result, compensationFailure) -> {
+                boolean removed = compensationFailure == null && result != null
+                    && result.status() == MinecraftBanGateway.Result.Status.SUCCESS;
+                if (!removed) {
+                    if (compensationFailure != null) {
+                        logOperationFailure("ban-compensation", discordId, compensationFailure);
+                    }
+                    LOG.error("Minecraft ban could not be rolled back after ownership persistence "
+                        + "failed [discordId={}, minecraftUuid={}]", discordId, minecraftUuid);
+                }
+                audit(AuditEvents.BAN_SYNC, AuditEvent.FAILED, discordId,
+                    minecraftUuid.toString(), removed
+                        ? "ban-compensated-after-ownership-persistence-failure"
+                        : "ban-ownership-and-compensation-failed");
+                return new BanSyncResult(BanSyncResult.Status.FAILED, removed
+                    ? "Ban was rolled back because ownership could not be recorded."
+                    : "Ban ownership could not be recorded or rolled back; administrator review is required.");
+            });
+    }
+
+    private static <T> CompletableFuture<T> invokeGateway(
+        java.util.function.Supplier<CompletableFuture<T>> operation) {
+        try {
+            return Objects.requireNonNull(operation.get(), "Gateway returned no future");
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    private static void logOperationFailure(
+        String operation, String discordId, Throwable failure) {
+        Throwable cause = failure;
+        while ((cause instanceof java.util.concurrent.CompletionException
+            || cause instanceof java.util.concurrent.ExecutionException)
+            && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        LOG.error("Ban synchronization operation failed [operation={}, discordId={}]",
+            operation, discordId, cause);
     }
 
     public CompletableFuture<BanSyncResult> handleGuildUnban(GuildUnbanEvent event) {
@@ -190,7 +267,7 @@ public final class BanSyncService {
 
     public record BanSyncResult(Status status, String detail) {
         public enum Status {
-            BANNED, UNBANNED, SKIPPED_DISABLED, IGNORED_WRONG_GUILD,
+            BANNED, UNBANNED, ALREADY_BANNED, SKIPPED_DISABLED, IGNORED_WRONG_GUILD,
             NO_LINKED_ACCOUNT, NOT_OWNED, FAILED, UNAVAILABLE
         }
 

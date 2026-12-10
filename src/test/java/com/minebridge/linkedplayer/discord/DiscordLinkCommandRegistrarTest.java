@@ -10,6 +10,8 @@ import com.minebridge.api.command.DiscordMember;
 import com.minebridge.api.command.DiscordPermissions;
 import com.minebridge.api.command.DiscordUser;
 import com.minebridge.api.command.InteractionActor;
+import com.minebridge.api.command.InteractionDeliveryException;
+import com.minebridge.api.command.InteractionFailureReason;
 import com.minebridge.api.command.InteractionResponder;
 import com.minebridge.api.command.ResponseVisibility;
 import com.minebridge.api.command.SlashCommandContext;
@@ -49,6 +51,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutionException;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -309,6 +312,128 @@ class DiscordLinkCommandRegistrarTest {
     }
 
     @Test
+    void elapsedAckDeadlineDoesNotAttemptAnInitialAcknowledgement() throws Exception {
+        Fixture f = newFixture("discord-ack-deadline");
+        try (DatabaseManager db = f.db()) {
+            InteractionResponder responder = mockResponder();
+            when(responder.getAckDeadlineState()).thenReturn(AckDeadlineState.DEADLINE_ELAPSED);
+
+            findSubcommand(f.definition(), "help").getHandler()
+                .handle(mockContext(DISCORD_USER_ID, responder))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            verify(responder, never()).deferReply(any());
+            verify(responder, never()).reply(any(), any());
+            verify(responder, never()).editOriginal(any());
+        }
+    }
+
+    @Test
+    void duplicateInitialAcknowledgementStateDoesNotAttemptAnotherAck() throws Exception {
+        Fixture f = newFixture("discord-ack-duplicate");
+        try (DatabaseManager db = f.db()) {
+            InteractionResponder responder = mockResponder();
+            when(responder.getAcknowledgementState())
+                .thenReturn(AcknowledgementState.INITIAL_ACK_IN_FLIGHT);
+
+            findSubcommand(f.definition(), "help").getHandler()
+                .handle(mockContext(DISCORD_USER_ID, responder))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            verify(responder, never()).deferReply(any());
+            verify(responder, never()).reply(any(), any());
+        }
+    }
+
+    @Test
+    void discord10062IsLoggedAsExpiredAndNeverRetried() throws Exception {
+        Fixture f = newFixture("discord-ack-expired");
+        try (DatabaseManager db = f.db()) {
+            InteractionResponder responder = mockResponder();
+            InteractionDeliveryException expired = new InteractionDeliveryException(
+                InteractionFailureReason.INTERACTION_EXPIRED,
+                "Discord rejected the initial acknowledgement with 10062");
+            when(responder.deferReply(any())).thenReturn(CompletableFuture.failedFuture(expired));
+            when(responder.getAcknowledgementState())
+                .thenReturn(AcknowledgementState.PENDING, AcknowledgementState.UNCERTAIN);
+            when(responder.getTokenState())
+                .thenReturn(TokenState.BEFORE_ACK, TokenState.DISCORD_EXPIRED);
+
+            Logger logger = Logger.getLogger("test");
+            java.util.List<String> records = new java.util.concurrent.CopyOnWriteArrayList<>();
+            java.util.logging.Handler handler = new java.util.logging.Handler() {
+                @Override
+                public void publish(java.util.logging.LogRecord record) {
+                    records.add(record.getMessage());
+                }
+                @Override public void flush() {}
+                @Override public void close() {}
+            };
+            logger.addHandler(handler);
+            try {
+                ExecutionException failure = org.junit.jupiter.api.Assertions.assertThrows(
+                    ExecutionException.class,
+                    () -> findSubcommand(f.definition(), "help").getHandler()
+                        .handle(mockContext(DISCORD_USER_ID, responder))
+                        .toCompletableFuture().get(5, TimeUnit.SECONDS));
+                assertEquals(expired, failure.getCause());
+                assertTrue(records.stream().anyMatch(message ->
+                    message.contains("classification=INTERACTION_EXPIRED")));
+            } finally {
+                logger.removeHandler(handler);
+            }
+
+            verify(responder, times(1)).deferReply(any());
+            verify(responder, never()).reply(any(), any());
+            verify(responder, never()).editOriginal(any());
+        }
+    }
+
+    @Test
+    void uncertainInitialAckUsesOnlyCorePermittedBestEffortEdit() throws Exception {
+        Fixture f = newFixture("discord-ack-uncertain");
+        try (DatabaseManager db = f.db()) {
+            InteractionResponder responder = mockResponder();
+            when(responder.deferReply(any())).thenReturn(CompletableFuture.failedFuture(
+                new InteractionDeliveryException(
+                    InteractionFailureReason.AMBIGUOUS_TRANSPORT_FAILURE, "transport timeout")));
+            when(responder.getAcknowledgementState())
+                .thenReturn(AcknowledgementState.PENDING, AcknowledgementState.UNCERTAIN);
+
+            findSubcommand(f.definition(), "help").getHandler()
+                .handle(mockContext(DISCORD_USER_ID, responder))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+            verify(responder, times(1)).deferReply(any());
+            assertTrue(captureEdit(responder).getContent().contains("Unable to process"));
+            verify(responder, never()).reply(any(), any());
+        }
+    }
+
+    @Test
+    void failedDeferredResponseDeliveryIsPropagatedWithoutAnotherEditAttempt() throws Exception {
+        Fixture f = newFixture("discord-edit-failure");
+        try (DatabaseManager db = f.db()) {
+            InteractionResponder responder = mockResponder();
+            InteractionDeliveryException deliveryFailure = new InteractionDeliveryException(
+                InteractionFailureReason.DISCORD_API_ERROR, "Discord rejected response edit");
+            when(responder.editOriginal(any()))
+                .thenReturn(CompletableFuture.failedFuture(deliveryFailure));
+
+            ExecutionException failure = org.junit.jupiter.api.Assertions.assertThrows(
+                ExecutionException.class,
+                () -> findSubcommand(f.definition(), "help").getHandler()
+                    .handle(mockContext(DISCORD_USER_ID, responder))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS));
+
+            assertEquals(deliveryFailure, failure.getCause());
+            verify(responder, times(1)).deferReply(any());
+            verify(responder, times(1)).editOriginal(any());
+            verify(responder, never()).reply(any(), any());
+        }
+    }
+
+    @Test
     void runtimeFailsInWebhookModeAndRegistersCommandsOnceInBotMode() throws Exception {
         Path dataDir = Files.createDirectory(tempDir.resolve("plugin-data"));
         JavaPlugin plugin = mock(JavaPlugin.class);
@@ -426,6 +551,7 @@ class DiscordLinkCommandRegistrarTest {
         when(responder.deferEdit()).thenReturn(CompletableFuture.completedFuture(null));
         when(responder.editOriginal(any())).thenReturn(CompletableFuture.completedFuture(null));
         when(responder.getAcknowledgementState()).thenReturn(AcknowledgementState.PENDING);
+        when(responder.getAckDeadlineState()).thenReturn(AckDeadlineState.WITHIN_DEADLINE);
         when(responder.getTokenState()).thenReturn(TokenState.BEFORE_ACK);
         return responder;
     }

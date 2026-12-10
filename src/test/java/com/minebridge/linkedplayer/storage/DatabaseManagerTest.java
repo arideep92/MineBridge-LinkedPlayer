@@ -6,6 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
@@ -199,6 +200,35 @@ class DatabaseManagerTest {
     }
 
     @Test
+    void sqliteWriterReportsBusyLockAfterConfiguredTimeoutAndRemainsUsable()
+        throws Exception {
+        Path path = tempDir.resolve("busy-lock.db");
+        DatabaseManager db = new DatabaseManager(
+            path, 100, Executors.newSingleThreadExecutor());
+        db.initialize();
+        try (Connection blocker = DriverManager.getConnection("jdbc:sqlite:" + path);
+             Statement statement = blocker.createStatement()) {
+            statement.execute("BEGIN IMMEDIATE");
+            CompletionException failure = assertThrows(CompletionException.class,
+                () -> db.inWriteTransaction(connection -> {
+                    connection.prepareStatement("""
+                        INSERT INTO permanent_links
+                        (discord_snowflake, minecraft_uuid, linked_at)
+                        VALUES ('locked-discord', 'locked-uuid', 1)
+                        """).executeUpdate();
+                    return null;
+                }).join());
+            assertInstanceOf(SQLException.class, failure.getCause());
+            assertTrue(failure.getCause().getMessage().toLowerCase().contains("locked")
+                || failure.getCause().getMessage().toLowerCase().contains("busy"));
+            statement.execute("ROLLBACK");
+            assertEquals(1, db.inWriteTransaction(connection -> 1).join());
+        } finally {
+            db.shutdown();
+        }
+    }
+
+    @Test
     void callerCanCancelOnlyWriterTasksThatHaveNotStarted() throws Exception {
         DatabaseManager db = new DatabaseManager(tempDir.resolve("caller-cancel.db"));
         db.initialize();
@@ -253,6 +283,42 @@ class DatabaseManagerTest {
         assertTrue(closed.get());
         assertEquals(null, db.cleanupFailure());
         db.shutdown();
+    }
+
+    @Test
+    void asynchronousShutdownStopsAdmissionWithoutWaitingOnInFlightWork() throws Exception {
+        JdbcPlan plan = new JdbcPlan();
+        DatabaseManager db = testDatabase(
+            tempDir.resolve("async-shutdown.db"), plan, 100, 100);
+        db.initialize();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        plan.closedLatch = closed;
+        CompletableFuture<Integer> running = db.submit(() -> {
+            started.countDown();
+            while (true) {
+                try {
+                    release.await();
+                    return 1;
+                } catch (InterruptedException expected) {
+                    // This test holds the writer until the asynchronous waiter returns.
+                }
+            }
+        });
+        assertTrue(started.await(1, TimeUnit.SECONDS));
+
+        long startNanos = System.nanoTime();
+        CompletableFuture<Void> shutdown = db.shutdownAsync();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertTrue(elapsedMillis < 100, "shutdown request must not wait for writer operations");
+        assertTrue(db.submit(() -> 2).isCompletedExceptionally());
+        assertThrows(java.util.concurrent.ExecutionException.class,
+            () -> shutdown.get(1, TimeUnit.SECONDS));
+        release.countDown();
+        assertTrue(closed.await(2, TimeUnit.SECONDS));
+        assertTrue(running.isCompletedExceptionally());
     }
 
     @Test

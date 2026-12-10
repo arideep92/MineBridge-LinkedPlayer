@@ -35,6 +35,7 @@ import java.time.Duration;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 
 public final class LinkedPlayerRuntime {
     private final JavaPlugin plugin;
@@ -147,8 +148,8 @@ public final class LinkedPlayerRuntime {
                     .minus(Duration.ofDays(config.auditRetentionDays()));
                 auditLogRepository.pruneOlderThan(cutoff).whenComplete((deleted, failure) -> {
                     if (failure != null) {
-                        plugin.getLogger().warning(
-                            "Audit log pruning failed: " + failure.getMessage());
+                        plugin.getLogger().log(Level.WARNING,
+                            "Audit log pruning failed", failure);
                     }
                 });
             }
@@ -164,6 +165,10 @@ public final class LinkedPlayerRuntime {
         } catch (Throwable startupFailure) {
             try {
                 shutdownOnce();
+                DatabaseManager db = database;
+                if (db != null) {
+                    db.shutdown();
+                }
             } catch (Throwable cleanupFailure) {
                 startupFailure.addSuppressed(cleanupFailure);
             }
@@ -208,8 +213,8 @@ public final class LinkedPlayerRuntime {
             try {
                 discordRegistrar.unregister(registrar);
             } catch (Throwable cleanupFailure) {
-                plugin.getLogger().warning(
-                    "Failed to unregister Discord slash commands: " + cleanupFailure.getMessage());
+                plugin.getLogger().log(Level.WARNING,
+                    "Failed to unregister Discord slash commands", cleanupFailure);
             }
         }
         activeSlashRegistrar = null;
@@ -219,11 +224,15 @@ public final class LinkedPlayerRuntime {
             try {
                 discordCommandRegistrar.unregisterComponents(componentRegistrar);
             } catch (Throwable cleanupFailure) {
-                plugin.getLogger().warning(
-                    "Failed to unregister Discord components: " + cleanupFailure.getMessage());
+                plugin.getLogger().log(Level.WARNING,
+                    "Failed to unregister Discord components", cleanupFailure);
             }
         }
         activeComponentRegistrar = null;
+        RoleSyncService roleService = roleSyncService;
+        if (roleService != null) {
+            roleService.shutdown();
+        }
         ScheduledExecutorService scheduler = roleScheduler;
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -231,12 +240,12 @@ public final class LinkedPlayerRuntime {
 
         DatabaseManager db = database;
         if (db != null) {
-            db.shutdown();
-            Throwable cleanupFailure = db.cleanupFailure();
-            if (cleanupFailure != null) {
-                plugin.getLogger().severe(
-                    "Database shutdown was incomplete: " + cleanupFailure.getMessage());
-            }
+            db.shutdownAsync().whenComplete((ignored, cleanupFailure) -> {
+                if (cleanupFailure != null) {
+                    plugin.getLogger().log(Level.SEVERE,
+                        "Database shutdown was incomplete", cleanupFailure);
+                }
+            });
         }
     }
 

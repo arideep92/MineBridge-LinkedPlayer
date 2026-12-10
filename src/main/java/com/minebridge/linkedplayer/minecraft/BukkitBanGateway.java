@@ -12,6 +12,8 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Real Minecraft ban gateway using Paper's profile ban list. Every
@@ -20,6 +22,8 @@ import java.util.concurrent.Executor;
  * addressed strictly by authenticated UUID-derived profile.
  */
 public final class BukkitBanGateway implements MinecraftBanGateway {
+    private static final Logger LOGGER = Logger.getLogger(BukkitBanGateway.class.getName());
+
     private final Server server;
     private final Executor mainThread;
 
@@ -42,11 +46,17 @@ public final class BukkitBanGateway implements MinecraftBanGateway {
             bans.addBan(profile, reason, (Instant) null, source);
             Player online = server.getPlayer(minecraftUuid);
             if (online != null && online.isOnline()) {
-                online.kick(net.kyori.adventure.text.Component.text(shortKickMessage(reason)));
+                try {
+                    online.kick(net.kyori.adventure.text.Component.text(shortKickMessage(reason)));
+                } catch (RuntimeException kickFailure) {
+                    LOGGER.log(Level.WARNING,
+                        "Player was banned but the disconnect failed [minecraftUuid="
+                            + minecraftUuid + "]", kickFailure);
+                }
             }
             return Result.success();
         }).handle((result, failure) -> failure != null
-            ? Result.failed(failure.getClass().getSimpleName()) : result);
+            ? logFailure("ban", minecraftUuid, failure) : result);
     }
 
     @Override
@@ -63,18 +73,25 @@ public final class BukkitBanGateway implements MinecraftBanGateway {
                 ? Result.failed("profile still banned after pardon")
                 : Result.success();
         }).handle((result, failure) -> failure != null
-            ? Result.failed(failure.getClass().getSimpleName()) : result);
+            ? logFailure("unban", minecraftUuid, failure) : result);
     }
 
     @Override
     public CompletableFuture<Boolean> isBannedByUuid(UUID minecraftUuid) {
         Objects.requireNonNull(minecraftUuid, "minecraftUuid");
         if (server == null) {
-            return CompletableFuture.completedFuture(false);
+            return CompletableFuture.failedFuture(
+                new IllegalStateException("Bukkit server unavailable for ban status check"));
         }
         return onMain(() ->
-            server.getBanList(BanListType.PROFILE).isBanned(profile(minecraftUuid, null)))
-            .handle((banned, failure) -> failure == null && Boolean.TRUE.equals(banned));
+            server.getBanList(BanListType.PROFILE).isBanned(profile(minecraftUuid, null)));
+    }
+
+    private static Result logFailure(String operation, UUID minecraftUuid, Throwable failure) {
+        LOGGER.log(Level.WARNING,
+            "Minecraft ban operation failed [operation=" + operation
+                + ", minecraftUuid=" + minecraftUuid + "]", failure);
+        return Result.failed(failure.getClass().getSimpleName());
     }
 
     private PlayerProfile profile(UUID uuid, String playerName) {
