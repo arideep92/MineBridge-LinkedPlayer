@@ -7,11 +7,13 @@ import com.minebridge.api.extension.MineBridgeExtension;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.runtime.LinkedPlayerRuntime;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-
 public final class LinkedPlayerExtension implements MineBridgeExtension {
-    private volatile LinkedPlayerRuntime runtime;
-    private final AtomicBoolean disabled = new AtomicBoolean();
+    private LinkedPlayerRuntime runtime;
+    private MineBridgeExtensionContext pendingEnableContext;
+    private boolean enableRequested;
+    private boolean disabled;
+    private boolean bukkitDisabled;
+    private boolean runtimeAttached;
 
     void register(MineBridgeBootstrap bootstrap) {
         ExtensionDescriptor descriptor = ExtensionDescriptor.builder()
@@ -25,32 +27,74 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
         bootstrap.register(descriptor, this);
     }
 
-    public void attachRuntime(LinkedPlayerRuntime runtime) {
+    public synchronized void attachRuntime(LinkedPlayerRuntime runtime) {
+        if (runtimeAttached) {
+            throw new IllegalStateException("A runtime is already attached");
+        }
+        java.util.Objects.requireNonNull(runtime, "runtime");
+        runtimeAttached = true;
         this.runtime = runtime;
+        if (disabled || (bukkitDisabled && !enableRequested)) {
+            disabled = true;
+            runtime.shutdownOnce();
+            return;
+        }
+        if (enableRequested) {
+            runtime.extensionEnabled(pendingEnableContext);
+        }
     }
 
     @Override
-    public void onExtensionEnable(MineBridgeExtensionContext context) {
-        if (runtime != null) {
+    public synchronized void onExtensionEnable(MineBridgeExtensionContext context) {
+        if (disabled) {
+            return;
+        }
+        enableRequested = true;
+        pendingEnableContext = java.util.Objects.requireNonNull(context, "context");
+        if (runtime != null && runtimeAttached) {
             runtime.extensionEnabled(context);
         }
     }
 
     @Override
-    public void onExtensionReload(MineBridgeExtensionContext context) {
-        if (runtime != null) {
+    public synchronized void onExtensionReload(MineBridgeExtensionContext context) {
+        if (runtime != null && runtimeAttached && !disabled) {
             runtime.extensionReload(context);
         }
     }
 
     @Override
-    public void onExtensionDisable() {
-        if (!disabled.compareAndSet(false, true)) {
+    public synchronized void onExtensionDisable() {
+        if (disabled) {
             return;
         }
+        disabled = true;
+        pendingEnableContext = null;
+        if (runtime != null && runtimeAttached) {
+            runtime.shutdownOnce();
+        }
+    }
 
+    synchronized void onBukkitDisable() {
+        bukkitDisabled = true;
+        if (!enableRequested && !disabled) {
+            disabled = true;
+            if (runtime != null && runtimeAttached) {
+                runtime.shutdownOnce();
+            }
+        }
+    }
+
+    synchronized void onRuntimeStartFailed() {
+        disabled = true;
+        enableRequested = false;
+        pendingEnableContext = null;
         if (runtime != null) {
             runtime.shutdownOnce();
         }
+    }
+
+    synchronized boolean isEnabled() {
+        return enableRequested && runtimeAttached && !disabled;
     }
 }

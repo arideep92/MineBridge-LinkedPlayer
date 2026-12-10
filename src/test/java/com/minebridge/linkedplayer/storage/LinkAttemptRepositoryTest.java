@@ -5,9 +5,16 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LinkAttemptRepositoryTest {
     @TempDir
@@ -22,7 +29,7 @@ class LinkAttemptRepositoryTest {
 
         repository.createPending(
             "attempt-1", "18446744073709551615",
-            new byte[]{1, 2, 3}, now, now.plusSeconds(300)).join();
+            new byte[32], now, now.plusSeconds(300)).join();
 
         db.inWriteTransaction(connection -> {
             try (var statement = connection.prepareStatement("""
@@ -72,7 +79,7 @@ class LinkAttemptRepositoryTest {
                     confirmation_expires_at
                 ) VALUES (
                     'attempt-2', '18446744073709551615', 'uuid-2',
-                    X'010203', 'AWAITING_DISCORD_CONFIRMATION', 1, 999
+                    zeroblob(32), 'AWAITING_DISCORD_CONFIRMATION', 1, 999
                 )
                 """).execute();
             return null;
@@ -117,5 +124,178 @@ class LinkAttemptRepositoryTest {
         }).join();
 
         db.shutdown();
+    }
+
+    @Test
+    void linkedDiscordCannotCreateAnotherPendingAttempt() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("already-linked.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        String discordId = "discord-linked";
+
+        db.inWriteTransaction(connection -> {
+            try (var insert = connection.prepareStatement("""
+                INSERT INTO permanent_links
+                (discord_snowflake, minecraft_uuid, linked_at)
+                VALUES (?, ?, ?)
+                """)) {
+                insert.setString(1, discordId);
+                insert.setString(2, "uuid-existing");
+                insert.setLong(3, now.getEpochSecond());
+                insert.executeUpdate();
+            }
+            return null;
+        }).join();
+
+        assertFalse(repository.createPending(
+            "attempt-linked", discordId, new byte[32], now, now.plusSeconds(300)).join());
+        int attempts = db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(
+                "SELECT count(*) FROM link_attempt");
+                 var result = statement.executeQuery()) {
+                result.next();
+                return result.getInt(1);
+            }
+        }).join();
+        assertEquals(0, attempts);
+        db.shutdown();
+    }
+
+    @Test
+    void duplicateUuidClaimLeavesTheSecondAttemptPending() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("duplicate-claim.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] firstDigest = new byte[32];
+        byte[] secondDigest = new byte[32];
+        secondDigest[0] = 1;
+        repository.createPending(
+            "attempt-first", "discord-first", firstDigest, now, now.plusSeconds(300)).join();
+        repository.createPending(
+            "attempt-second", "discord-second", secondDigest, now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-first", firstDigest, "uuid-shared", "one",
+                now, now.plusSeconds(300)).join());
+        assertEquals(LinkAttemptRepository.ClaimResult.CONFLICT,
+            repository.claim("attempt-second", secondDigest, "uuid-shared", "two",
+                now, now.plusSeconds(300)).join());
+        assertEquals("AWAITING_DISCORD_CONFIRMATION",
+            stateOf(db, "attempt-first"));
+        assertEquals("PENDING_CODE", stateOf(db, "attempt-second"));
+        db.shutdown();
+    }
+
+    @Test
+    void concurrentClaimsForOneUuidAllowExactlyOneClaim() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("concurrent-claim.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] firstDigest = new byte[32];
+        byte[] secondDigest = new byte[32];
+        secondDigest[0] = 2;
+        repository.createPending(
+            "attempt-concurrent-1", "discord-concurrent-1",
+            firstDigest, now, now.plusSeconds(300)).join();
+        repository.createPending(
+            "attempt-concurrent-2", "discord-concurrent-2",
+            secondDigest, now, now.plusSeconds(300)).join();
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        var callers = Executors.newFixedThreadPool(2);
+        try {
+            var first = callers.submit(() -> {
+                ready.countDown();
+                start.await();
+                return repository.claim("attempt-concurrent-1", firstDigest,
+                    "uuid-concurrent", "one", now, now.plusSeconds(300)).join();
+            });
+            var second = callers.submit(() -> {
+                ready.countDown();
+                start.await();
+                return repository.claim("attempt-concurrent-2", secondDigest,
+                    "uuid-concurrent", "two", now, now.plusSeconds(300)).join();
+            });
+
+            assertTrue(ready.await(1, TimeUnit.SECONDS));
+            start.countDown();
+            List<LinkAttemptRepository.ClaimResult> results =
+                List.of(first.get(2, TimeUnit.SECONDS), second.get(2, TimeUnit.SECONDS));
+            assertEquals(1, results.stream()
+                .filter(result -> result == LinkAttemptRepository.ClaimResult.CLAIMED)
+                .count());
+            assertEquals(1, results.stream()
+                .filter(result -> result == LinkAttemptRepository.ClaimResult.CONFLICT)
+                .count());
+        } finally {
+            callers.shutdownNow();
+        }
+        db.shutdown();
+    }
+
+    @Test
+    void claimUsesCandidateDigestAndRejectsMismatches() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("digest-claim.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] digest = new byte[32];
+        byte[] wrongDigest = new byte[32];
+        wrongDigest[0] = 1;
+        repository.createPending(
+            "attempt-digest", "discord-digest", digest, now, now.plusSeconds(300)).join();
+
+        assertEquals(LinkAttemptRepository.ClaimResult.NOT_FOUND,
+            repository.claim("attempt-digest", wrongDigest, "uuid-digest", "name",
+                now, now.plusSeconds(300)).join());
+        assertEquals("PENDING_CODE", stateOf(db, "attempt-digest"));
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-digest", digest, "uuid-digest", "name",
+                now, now.plusSeconds(300)).join());
+        db.shutdown();
+    }
+
+    @Test
+    void expiredAttemptsReleaseActiveDiscordAndUuidReservations() throws Exception {
+        DatabaseManager db = new DatabaseManager(tempDir.resolve("expired-reservations.db"));
+        db.initialize();
+        LinkAttemptRepository repository = new LinkAttemptRepository(db);
+        Instant now = Instant.parse("2026-12-08T00:00:00Z");
+        byte[] firstDigest = new byte[32];
+        byte[] secondDigest = new byte[32];
+        secondDigest[0] = 3;
+        repository.createPending("attempt-expiring", "discord-expiring",
+            firstDigest, now, now.plusSeconds(60)).join();
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-expiring", firstDigest,
+                "uuid-reusable", "first", now, now.plusSeconds(1)).join());
+
+        Instant afterExpiry = now.plusSeconds(2);
+        assertTrue(repository.createPending("attempt-replacement", "discord-expiring",
+            secondDigest, afterExpiry, afterExpiry.plusSeconds(60)).join());
+        assertEquals(LinkAttemptRepository.ClaimResult.CLAIMED,
+            repository.claim("attempt-replacement", secondDigest,
+                "uuid-reusable", "second", afterExpiry,
+                afterExpiry.plusSeconds(60)).join());
+        db.shutdown();
+    }
+
+    private static String stateOf(DatabaseManager db, String attemptId) {
+        return db.inWriteTransaction(connection -> {
+            try (var statement = connection.prepareStatement(
+                "SELECT state FROM link_attempt WHERE attempt_id = ?")) {
+                statement.setString(1, attemptId);
+                try (var result = statement.executeQuery()) {
+                    if (!result.next()) {
+                        throw new AssertionError("Missing attempt " + attemptId);
+                    }
+                    return result.getString(1);
+                }
+            }
+        }).join();
     }
 }

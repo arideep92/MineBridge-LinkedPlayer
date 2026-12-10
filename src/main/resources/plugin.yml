@@ -3,4 +3,4 @@ main: com.minebridge.linkedplayer.LinkedPlayerPlugin
 version: 1.0.0-SNAPSHOT
 api-version: '1.21'
 depend:
-  - MineBridge-Core
+  - MineBridge

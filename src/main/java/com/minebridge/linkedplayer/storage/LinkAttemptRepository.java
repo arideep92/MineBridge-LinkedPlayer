@@ -1,5 +1,6 @@
 package com.minebridge.linkedplayer.storage;
 
+import java.security.MessageDigest;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -21,7 +22,23 @@ public final class LinkAttemptRepository {
         Instant now,
         Instant codeExpiresAt) {
 
+        if (codeDigest == null || codeDigest.length != 32) {
+            return CompletableFuture.failedFuture(
+                new IllegalArgumentException("Code digest must contain 32 bytes"));
+        }
         return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement linked = connection.prepareStatement("""
+                SELECT 1 FROM permanent_links WHERE discord_snowflake = ?
+                """)) {
+                linked.setString(1, initiatorDiscordId);
+                try (ResultSet row = linked.executeQuery()) {
+                    if (row.next()) {
+                        return false;
+                    }
+                }
+            }
+
             try (PreparedStatement insert = connection.prepareStatement("""
                 INSERT INTO link_attempt (
                     attempt_id, initiator_discord_id, code_digest, state,
@@ -47,30 +64,47 @@ public final class LinkAttemptRepository {
         Instant confirmationExpiresAt) {
 
         return database.inWriteTransaction(connection -> {
+            if (codeDigest == null || codeDigest.length != 32) {
+                return ClaimResult.NOT_FOUND;
+            }
+            expireDueAttempts(connection, now.getEpochSecond());
+
+            byte[] storedDigest;
+            String initiator;
+            String state;
+            long codeExpiresAt;
             try (PreparedStatement find = connection.prepareStatement("""
-                SELECT initiator_discord_id, state, code_expires_at
+                SELECT initiator_discord_id, state, code_expires_at, code_digest
                 FROM link_attempt
-                WHERE attempt_id = ? AND code_digest = ?
+                WHERE attempt_id = ?
                 """)) {
                 find.setString(1, attemptId);
-                find.setBytes(2, codeDigest);
                 try (ResultSet row = find.executeQuery()) {
                     if (!row.next()) {
                         return ClaimResult.NOT_FOUND;
                     }
-                    if (!"PENDING_CODE".equals(row.getString("state"))) {
-                        return ClaimResult.INVALID_STATE;
-                    }
-                    long codeExpiresAt = row.getLong("code_expires_at");
-                    if (row.wasNull() || codeExpiresAt < now.getEpochSecond()) {
-                        return ClaimResult.EXPIRED;
-                    }
-                    String initiator = row.getString("initiator_discord_id");
-                    if (mappingExists(connection, "discord_snowflake", initiator)
-                        || mappingExists(connection, "minecraft_uuid", minecraftUuid)) {
-                        return ClaimResult.CONFLICT;
-                    }
+                    initiator = row.getString("initiator_discord_id");
+                    state = row.getString("state");
+                    codeExpiresAt = row.getLong("code_expires_at");
+                    storedDigest = row.getBytes("code_digest");
                 }
+            }
+            if (storedDigest == null || storedDigest.length != 32
+                || !MessageDigest.isEqual(storedDigest, codeDigest)) {
+                return ClaimResult.NOT_FOUND;
+            }
+            if ("EXPIRED".equals(state)) {
+                return ClaimResult.EXPIRED;
+            }
+            if (!"PENDING_CODE".equals(state)) {
+                return ClaimResult.INVALID_STATE;
+            }
+            if (codeExpiresAt < now.getEpochSecond()) {
+                return ClaimResult.EXPIRED;
+            }
+            if (mappingExists(connection, "discord_snowflake", initiator)
+                || mappingExists(connection, "minecraft_uuid", minecraftUuid)) {
+                return ClaimResult.CONFLICT;
             }
 
             try (PreparedStatement transition = connection.prepareStatement("""
@@ -82,18 +116,49 @@ public final class LinkAttemptRepository {
                     confirmation_expires_at = ?
                 WHERE attempt_id = ?
                   AND state = 'PENDING_CODE'
-                  AND code_digest = ?
                 """)) {
                 transition.setString(1, minecraftUuid);
                 transition.setString(2, playerName);
                 transition.setLong(3, now.getEpochSecond());
                 transition.setLong(4, confirmationExpiresAt.getEpochSecond());
                 transition.setString(5, attemptId);
-                transition.setBytes(6, codeDigest);
-                return transition.executeUpdate() == 1
-                    ? ClaimResult.CLAIMED : ClaimResult.CONFLICT;
+                try {
+                    return transition.executeUpdate() == 1
+                        ? ClaimResult.CLAIMED : ClaimResult.CONFLICT;
+                } catch (SQLException failure) {
+                    if (isConstraintViolation(failure)) {
+                        return ClaimResult.CONFLICT;
+                    }
+                    throw failure;
+                }
             }
         });
+    }
+
+    private static boolean isConstraintViolation(SQLException failure) {
+        return (failure.getErrorCode() & 0xff) == 19;
+    }
+
+    private static void expireDueAttempts(
+        java.sql.Connection connection, long nowEpochSecond) throws SQLException {
+        try (PreparedStatement expirePending = connection.prepareStatement("""
+            UPDATE link_attempt
+            SET state = 'EXPIRED'
+            WHERE state = 'PENDING_CODE'
+              AND (code_expires_at IS NULL OR code_expires_at <= ?)
+            """);
+             PreparedStatement expireAwaiting = connection.prepareStatement("""
+            UPDATE link_attempt
+            SET state = 'EXPIRED'
+            WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
+              AND (confirmation_expires_at IS NULL
+                   OR confirmation_expires_at <= ?)
+            """)) {
+            expirePending.setLong(1, nowEpochSecond);
+            expirePending.executeUpdate();
+            expireAwaiting.setLong(1, nowEpochSecond);
+            expireAwaiting.executeUpdate();
+        }
     }
 
     public CompletableFuture<ConfirmationResult> confirm(
@@ -102,6 +167,7 @@ public final class LinkAttemptRepository {
         Instant now) {
 
         return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
             try (PreparedStatement find = connection.prepareStatement("""
                 SELECT initiator_discord_id, minecraft_uuid, state,
                        confirmation_expires_at
@@ -122,6 +188,9 @@ public final class LinkAttemptRepository {
                     String minecraftUuid = row.getString("minecraft_uuid");
                     String state = row.getString("state");
 
+                    if ("EXPIRED".equals(state)) {
+                        return ConfirmationResult.EXPIRED;
+                    }
                     if ("LINKED".equals(state)) {
                         if (minecraftUuid == null
                             || !mappingMatches(connection,

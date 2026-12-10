@@ -12,8 +12,30 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
 
     @Override
     public void onLoad() {
-        MineBridgeBootstrapProvider.get().ifPresent(bootstrap ->
-            registerExtension(bootstrap));
+        MineBridgeBootstrapProvider.get().ifPresent(bootstrap -> {
+            try {
+                startRuntime();
+                extension = new LinkedPlayerExtension();
+                extension.attachRuntime(runtime);
+                registerExtension(bootstrap);
+            } catch (Throwable startupFailure) {
+                if (runtime != null) {
+                    runtime.shutdownOnce();
+                }
+                if (extension != null) {
+                    extension.onRuntimeStartFailed();
+                }
+                getLogger().severe(
+                    "LinkedPlayer failed to initialize before extension registration: "
+                        + startupFailure.getMessage());
+                if (startupFailure instanceof Error error) {
+                    throw error;
+                }
+                throw new IllegalStateException(
+                    "LinkedPlayer could not initialize before extension registration",
+                    startupFailure);
+            }
+        });
     }
 
     private void registerExtension(MineBridgeBootstrap bootstrap) {
@@ -24,11 +46,8 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         try {
-            LinkedPlayerConfig config = LinkedPlayerConfig.load(this);
-            runtime = new LinkedPlayerRuntime(this, config);
-            runtime.start();
-            if (extension != null) {
-                extension.attachRuntime(runtime);
+            if (runtime == null) {
+                startRuntime();
             }
 
             if (extension == null) {
@@ -38,22 +57,36 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
             }
         } catch (Exception e) {
             getLogger().severe("LinkedPlayer failed to start: " + e.getMessage());
+            if (runtime != null) {
+                runtime.shutdownOnce();
+            }
+            if (extension != null) {
+                extension.onRuntimeStartFailed();
+            }
             getServer().getPluginManager().disablePlugin(this);
         }
     }
 
+    private void startRuntime() throws Exception {
+        LinkedPlayerConfig config = LinkedPlayerConfig.load(this);
+        runtime = new LinkedPlayerRuntime(this, config);
+        runtime.start();
+    }
+
     @Override
     public void onDisable() {
-        // Bukkit disable intentionally does not close the database. Core-owned
-        // extension disable is responsible for the final runtime shutdown.
         if (runtime != null) {
             runtime.stopBukkitAdmission();
         }
 
-        // If Core never made the extension available, there is no Core interaction
-        // drain to coordinate. This fallback is isolated to that unavailable-Core case.
-        if (extension == null && runtime != null) {
-            runtime.shutdownOnce();
+        if (extension == null) {
+            if (runtime != null) {
+                runtime.shutdownOnce();
+            }
+        } else {
+            // A runtime that never received Core's enable callback has no registered
+            // extension interaction work and can be closed on Bukkit disable.
+            extension.onBukkitDisable();
         }
     }
 }

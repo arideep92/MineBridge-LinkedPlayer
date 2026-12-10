@@ -5,9 +5,21 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 public final class HmacSecretFile {
@@ -23,13 +35,29 @@ public final class HmacSecretFile {
     }
 
     public static HmacSecretFile loadOrCreate(Path path) throws IOException {
+        return loadOrCreate(path, HmacSecretFile::protectOwnerOnly);
+    }
+
+    static HmacSecretFile loadOrCreate(Path path, PermissionSetter permissionSetter)
+        throws IOException {
         if (path == null) {
             throw new IllegalArgumentException("Secret path must not be null");
         }
-        if (!Files.exists(path)) {
-            createNew(path);
+        if (Files.isSymbolicLink(path)) {
+            throw new IOException("HMAC secret file must not be a symbolic link");
+        }
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                createNew(path, permissionSetter);
+            } catch (java.nio.file.FileAlreadyExistsException concurrentCreator) {
+                // Another creator installed a complete file before the no-replace move.
+            }
         }
 
+        if (Files.isSymbolicLink(path)) {
+            throw new IOException("HMAC secret file must not be a symbolic link");
+        }
+        permissionSetter.protect(path);
         byte[] encoded;
         try {
             encoded = Files.readAllBytes(path);
@@ -39,20 +67,24 @@ public final class HmacSecretFile {
 
         if (encoded.length != SECRET_BYTES + 8
             || !new String(encoded, 0, 8, StandardCharsets.US_ASCII).equals("MBLPKEY1")) {
+            java.util.Arrays.fill(encoded, (byte) 0);
             throw new IOException("Invalid HMAC secret file format: " + path);
         }
 
         byte[] secret = new byte[SECRET_BYTES];
         System.arraycopy(encoded, 8, secret, 0, SECRET_BYTES);
-        applyOwnerOnlyPermissions(path);
-        return new HmacSecretFile(secret);
+        java.util.Arrays.fill(encoded, (byte) 0);
+        try {
+            return new HmacSecretFile(secret);
+        } finally {
+            java.util.Arrays.fill(secret, (byte) 0);
+        }
     }
 
-    private static void createNew(Path path) throws IOException {
+    private static void createNew(Path path, PermissionSetter permissionSetter)
+        throws IOException {
         Path parent = path.toAbsolutePath().getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
+        Files.createDirectories(parent);
 
         byte[] secret = new byte[SECRET_BYTES];
         new SecureRandom().nextBytes(secret);
@@ -61,16 +93,22 @@ public final class HmacSecretFile {
             .put(secret)
             .array();
 
-        Path temporary = Files.createTempFile(
-            parent, path.getFileName().toString(), ".tmp");
+        String prefix = path.getFileName().toString();
+        while (prefix.length() < 3) {
+            prefix += "_";
+        }
+        Path temporary = Files.createTempFile(parent, prefix, ".tmp");
         try {
+            permissionSetter.protect(temporary);
             try (FileChannel channel = FileChannel.open(
                 temporary,
                 Set.of(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING))) {
-                channel.write(ByteBuffer.wrap(content));
+                ByteBuffer buffer = ByteBuffer.wrap(content);
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
                 channel.force(true);
             }
-            applyOwnerOnlyPermissions(temporary);
             Files.move(temporary, path);
         } finally {
             Files.deleteIfExists(temporary);
@@ -79,17 +117,53 @@ public final class HmacSecretFile {
         }
     }
 
-    private static void applyOwnerOnlyPermissions(Path path) {
+    private static void protectOwnerOnly(Path path) throws IOException {
         try {
-            java.nio.file.attribute.PosixFileAttributeView view =
-                Files.getFileAttributeView(
-                    path, java.nio.file.attribute.PosixFileAttributeView.class);
+            PosixFileAttributeView view =
+                Files.getFileAttributeView(path, PosixFileAttributeView.class);
             if (view != null) {
-                view.setPermissions(java.nio.file.attribute.PosixFilePermissions
-                    .fromString("rw-------"));
+                Set<PosixFilePermission> ownerOnly =
+                    PosixFilePermissions.fromString("rw-------");
+                view.setPermissions(ownerOnly);
+                if (!view.readAttributes().permissions().equals(ownerOnly)) {
+                    throw new IOException(
+                        "Could not verify owner-only HMAC secret permissions: " + path);
+                }
+                return;
             }
-        } catch (UnsupportedOperationException | IOException | SecurityException ignored) {
-            // POSIX permissions are not supported or cannot be changed on this OS/filesystem.
+            AclFileAttributeView aclView =
+                Files.getFileAttributeView(path, AclFileAttributeView.class);
+            if (aclView == null) {
+                throw new IOException(
+                    "Filesystem provides no supported owner-only permission mechanism: " + path);
+            }
+            UserPrincipal owner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS);
+            AclEntry ownerEntry = AclEntry.newBuilder()
+                .setType(AclEntryType.ALLOW)
+                .setPrincipal(owner)
+                .setPermissions(EnumSet.of(
+                    AclEntryPermission.READ_DATA,
+                    AclEntryPermission.WRITE_DATA,
+                    AclEntryPermission.APPEND_DATA,
+                    AclEntryPermission.READ_ATTRIBUTES,
+                    AclEntryPermission.WRITE_ATTRIBUTES,
+                    AclEntryPermission.READ_ACL,
+                    AclEntryPermission.WRITE_ACL))
+                .setFlags(EnumSet.noneOf(AclEntryFlag.class))
+                .build();
+            aclView.setAcl(List.of(ownerEntry));
+            if (!aclView.getAcl().equals(List.of(ownerEntry))) {
+                throw new IOException(
+                    "Could not verify owner-only HMAC secret ACL: " + path);
+            }
+        } catch (UnsupportedOperationException | SecurityException e) {
+            throw new IOException(
+                "Could not establish owner-only HMAC secret permissions: " + path, e);
         }
+    }
+
+    @FunctionalInterface
+    interface PermissionSetter {
+        void protect(Path path) throws IOException;
     }
 }
