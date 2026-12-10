@@ -39,12 +39,15 @@ class LinkingServiceTest {
     Path tempDir;
 
     @Test
-    void codeNormalizerHandlesCrockfordLookalikesHyphensAndRejectsInvalid() {
-        assertEquals(Optional.of("01123456789A"), CodeNormalizer.normalize("oIl-2345-6789-a"));
+    void codeNormalizerHandlesSixDigitsHyphensAndRejectsInvalid() {
+        assertEquals(Optional.of("482193"), CodeNormalizer.normalize(" 482-193 "));
+        assertEquals(Optional.of("000042"), CodeNormalizer.normalize("000042"));
         assertEquals(Optional.empty(), CodeNormalizer.normalize(null));
         assertEquals(Optional.empty(), CodeNormalizer.normalize(""));
-        assertEquals(Optional.empty(), CodeNormalizer.normalize("SHORT"));
-        assertEquals(Optional.empty(), CodeNormalizer.normalize("UUUUUUUUUUUU"));
+        assertEquals(Optional.empty(), CodeNormalizer.normalize("48219"));
+        assertEquals(Optional.empty(), CodeNormalizer.normalize("4821937"));
+        assertEquals(Optional.empty(), CodeNormalizer.normalize("48219A"));
+        assertEquals(Optional.empty(), CodeNormalizer.normalize("SHORTS"));
     }
 
     @Test

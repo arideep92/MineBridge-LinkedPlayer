@@ -238,7 +238,31 @@ public final class DatabaseManager implements Closeable {
         throw new Exception(failure);
     }
 
-    private static final int CURRENT_SCHEMA_VERSION = 2;
+    private static final int CURRENT_SCHEMA_VERSION = 3;
+
+    private static final String LINK_ATTEMPT_V3_DDL = """
+        CREATE TABLE %s (
+            attempt_id TEXT PRIMARY KEY,
+            initiator_discord_id TEXT,
+            minecraft_uuid TEXT,
+            player_name TEXT,
+            code_digest BLOB NOT NULL UNIQUE CHECK (length(code_digest) = 32),
+            state TEXT NOT NULL CHECK (
+                state IN (
+                    'PENDING_CODE',
+                    'AWAITING_DISCORD_CONFIRMATION',
+                    'LINKED',
+                    'CANCELLED',
+                    'EXPIRED'
+                )
+            ),
+            created_at INTEGER NOT NULL,
+            code_expires_at INTEGER,
+            claim_time INTEGER,
+            confirmation_expires_at INTEGER,
+            code_entry_failures INTEGER NOT NULL DEFAULT 0
+        )
+        """;
 
     private static void executeSchema(Connection db) throws SQLException {
         boolean previousAutoCommit = db.getAutoCommit();
@@ -264,49 +288,7 @@ public final class DatabaseManager implements Closeable {
                         linked_at INTEGER NOT NULL
                     )
                     """);
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS link_attempt (
-                        attempt_id TEXT PRIMARY KEY,
-                        initiator_discord_id TEXT NOT NULL,
-                        minecraft_uuid TEXT,
-                        player_name TEXT,
-                        code_digest BLOB NOT NULL UNIQUE CHECK (length(code_digest) = 32),
-                        state TEXT NOT NULL CHECK (
-                            state IN (
-                                'PENDING_CODE',
-                                'AWAITING_DISCORD_CONFIRMATION',
-                                'LINKED',
-                                'CANCELLED',
-                                'EXPIRED'
-                            )
-                        ),
-                        created_at INTEGER NOT NULL,
-                        code_expires_at INTEGER,
-                        claim_time INTEGER,
-                        confirmation_expires_at INTEGER
-                    )
-                    """);
-                statement.executeUpdate("""
-                    CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_discord
-                    ON link_attempt(initiator_discord_id)
-                    WHERE state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
-                    """);
-                statement.executeUpdate("""
-                    CREATE UNIQUE INDEX IF NOT EXISTS one_active_claim_per_minecraft_uuid
-                    ON link_attempt(minecraft_uuid)
-                    WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
-                      AND minecraft_uuid IS NOT NULL
-                    """);
-                statement.executeUpdate("""
-                    CREATE INDEX IF NOT EXISTS pending_code_expiry
-                    ON link_attempt(code_expires_at)
-                    WHERE state = 'PENDING_CODE'
-                    """);
-                statement.executeUpdate("""
-                    CREATE INDEX IF NOT EXISTS confirmation_expiry
-                    ON link_attempt(confirmation_expires_at)
-                    WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
-                    """);
+                statement.executeUpdate(LINK_ATTEMPT_V3_DDL.formatted("IF NOT EXISTS link_attempt"));
                 statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS confirmation_audit (
                         attempt_id TEXT PRIMARY KEY,
@@ -325,30 +307,29 @@ public final class DatabaseManager implements Closeable {
                                 + " is missing required table: " + requiredTable);
                     }
                 }
+                if (userVersion < 3) {
+                    // v2 -> v3: rebuild link_attempt so initiator_discord_id can be
+                    // NULL for Minecraft-initiated attempts and code_entry_failures
+                    // exists. All rows (links are in permanent_links; attempts keep
+                    // their state/digests) are copied inside this transaction, so a
+                    // failure rolls the whole migration back.
+                    statement.executeUpdate(LINK_ATTEMPT_V3_DDL.formatted("link_attempt_v3"));
+                    statement.executeUpdate("""
+                        INSERT INTO link_attempt_v3 (
+                            attempt_id, initiator_discord_id, minecraft_uuid,
+                            player_name, code_digest, state, created_at,
+                            code_expires_at, claim_time, confirmation_expires_at
+                        )
+                        SELECT attempt_id, initiator_discord_id, minecraft_uuid,
+                            player_name, code_digest, state, created_at,
+                            code_expires_at, claim_time, confirmation_expires_at
+                        FROM link_attempt
+                        """);
+                    statement.executeUpdate("DROP TABLE link_attempt");
+                    statement.executeUpdate(
+                        "ALTER TABLE link_attempt_v3 RENAME TO link_attempt");
+                }
             }
-            // Non-destructive repair: recreate any missing required indexes
-            // (e.g. dropped on a version >= 1 database) without touching tables or data.
-            statement.executeUpdate("""
-                CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_discord
-                ON link_attempt(initiator_discord_id)
-                WHERE state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
-                """);
-            statement.executeUpdate("""
-                CREATE UNIQUE INDEX IF NOT EXISTS one_active_claim_per_minecraft_uuid
-                ON link_attempt(minecraft_uuid)
-                WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
-                  AND minecraft_uuid IS NOT NULL
-                """);
-            statement.executeUpdate("""
-                CREATE INDEX IF NOT EXISTS pending_code_expiry
-                ON link_attempt(code_expires_at)
-                WHERE state = 'PENDING_CODE'
-                """);
-            statement.executeUpdate("""
-                CREATE INDEX IF NOT EXISTS confirmation_expiry
-                ON link_attempt(confirmation_expires_at)
-                WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
-                """);
             if (userVersion < 2 || !tableExists(statement, "unlink_audit")) {
                 statement.executeUpdate("""
                     CREATE TABLE unlink_audit (
@@ -362,6 +343,60 @@ public final class DatabaseManager implements Closeable {
                     )
                     """);
             }
+            // Schema v3 additions (idempotent repair on every startup).
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    audit_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    discord_snowflake TEXT,
+                    minecraft_uuid TEXT,
+                    actor_type TEXT NOT NULL,
+                    actor_id TEXT,
+                    detail TEXT,
+                    created_at INTEGER NOT NULL
+                )
+                """);
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS synced_bans (
+                    discord_snowflake TEXT NOT NULL,
+                    minecraft_uuid TEXT NOT NULL,
+                    guild_id TEXT NOT NULL,
+                    reason TEXT,
+                    source TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    removed_at INTEGER,
+                    PRIMARY KEY (discord_snowflake, minecraft_uuid, guild_id)
+                )
+                """);
+            // Non-destructive repair: recreate any missing required indexes
+            // without touching tables or data.
+            statement.executeUpdate("""
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_discord
+                ON link_attempt(initiator_discord_id)
+                WHERE initiator_discord_id IS NOT NULL
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """);
+            statement.executeUpdate("""
+                CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt_per_minecraft
+                ON link_attempt(minecraft_uuid)
+                WHERE minecraft_uuid IS NOT NULL
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """);
+            statement.executeUpdate("""
+                CREATE INDEX IF NOT EXISTS pending_code_expiry
+                ON link_attempt(code_expires_at)
+                WHERE state = 'PENDING_CODE'
+                """);
+            statement.executeUpdate("""
+                CREATE INDEX IF NOT EXISTS confirmation_expiry
+                ON link_attempt(confirmation_expires_at)
+                WHERE state = 'AWAITING_DISCORD_CONFIRMATION'
+                """);
+            statement.executeUpdate("""
+                CREATE INDEX IF NOT EXISTS audit_log_created_idx
+                ON audit_log(created_at)
+                """);
             if (userVersion != CURRENT_SCHEMA_VERSION) {
                 statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
             }

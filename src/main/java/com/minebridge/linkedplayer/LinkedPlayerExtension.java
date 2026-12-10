@@ -25,7 +25,8 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
             .description("Secure Minecraft-Discord account linking")
             .build();
 
-        bootstrap.register(descriptor, this, MineBridgeCapability.SLASH_COMMANDS);
+        bootstrap.register(descriptor, this, MineBridgeCapability.SLASH_COMMANDS,
+            MineBridgeCapability.INTERACTIVE_COMPONENTS);
     }
 
     public synchronized void attachRuntime(LinkedPlayerRuntime runtime) {

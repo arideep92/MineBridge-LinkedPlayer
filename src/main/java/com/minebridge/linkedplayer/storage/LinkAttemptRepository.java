@@ -635,6 +635,287 @@ public final class LinkAttemptRepository {
         });
     }
 
+// --- Minecraft-first linking (schema v3) ---
+
+    public enum McCreateResult {
+        CREATED, CONFLICT, CODE_COLLISION
+    }
+
+    /**
+     * Creates a Minecraft-initiated pending attempt. The Discord initiator is
+     * unknown until that user enters the code, so initiator_discord_id is NULL.
+     * A digest-collision (unique code_digest) is reported distinctly so the
+     * caller can regenerate; an already-linked/already-active Minecraft
+     * account is a plain CONFLICT.
+     */
+    public CompletableFuture<McCreateResult> createPendingForMinecraft(
+        String attemptId,
+        String minecraftUuid,
+        String playerName,
+        byte[] codeDigest,
+        Instant now,
+        Instant codeExpiresAt) {
+        if (codeDigest == null || codeDigest.length != 32) {
+            return CompletableFuture.failedFuture(
+                new IllegalArgumentException("Code digest must contain 32 bytes"));
+        }
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            if (mappingExists(connection, "minecraft_uuid", minecraftUuid)) {
+                return McCreateResult.CONFLICT;
+            }
+            try (PreparedStatement insert = connection.prepareStatement("""
+                INSERT INTO link_attempt (
+                    attempt_id, initiator_discord_id, minecraft_uuid, player_name,
+                    code_digest, state, created_at, code_expires_at, code_entry_failures
+                ) VALUES (?, NULL, ?, ?, ?, 'PENDING_CODE', ?, ?, 0)
+                """)) {
+                insert.setString(1, attemptId);
+                insert.setString(2, minecraftUuid);
+                insert.setString(3, playerName);
+                insert.setBytes(4, codeDigest);
+                insert.setLong(5, now.getEpochSecond());
+                insert.setLong(6, codeExpiresAt.getEpochSecond());
+                if (insert.executeUpdate() != 1) {
+                    return McCreateResult.CONFLICT;
+                }
+                return McCreateResult.CREATED;
+            } catch (SQLException failure) {
+                if (isConstraintViolation(failure)) {
+                    String msg = failure.getMessage() == null ? "" : failure.getMessage();
+                    return msg.contains("code_digest")
+                        ? McCreateResult.CODE_COLLISION : McCreateResult.CONFLICT;
+                }
+                throw failure;
+            }
+        });
+    }
+
+    public enum CodeEntryOutcome {
+        ENTERED, NOT_FOUND, EXPIRED, INVALID_STATE, CONFLICT, ALREADY_LINKED,
+        TOO_MANY_FAILURES
+    }
+
+    public record CodeEntryResult(
+        CodeEntryOutcome outcome,
+        String attemptId,
+        String minecraftUuid,
+        String playerName,
+        Instant confirmationExpiresAt) {
+        static CodeEntryResult of(CodeEntryOutcome outcome) {
+            return new CodeEntryResult(outcome, null, null, null, null);
+        }
+    }
+
+    /**
+     * Binds a Minecraft-initiated pending attempt to the Discord user who
+     * entered its code and moves it to AWAITING_DISCORD_CONFIRMATION.
+     * Digest-matched entries that are rejected for conflict reasons count
+     * against the per-code failure budget; exhausting it cancels the attempt
+     * so the code can never be entered again.
+     */
+    public CompletableFuture<CodeEntryResult> enterCodeByDigest(
+        byte[] codeDigest,
+        String discordId,
+        Instant now,
+        Instant confirmationExpiresAt,
+        int maxFailuresPerCode) {
+        return database.inWriteTransaction(connection -> {
+            if (codeDigest == null || codeDigest.length != 32) {
+                return CodeEntryResult.of(CodeEntryOutcome.NOT_FOUND);
+            }
+            expireDueAttempts(connection, now.getEpochSecond());
+            if (mappingExists(connection, "discord_snowflake", discordId)) {
+                return CodeEntryResult.of(CodeEntryOutcome.ALREADY_LINKED);
+            }
+            String attemptId;
+            String state;
+            String minecraftUuid;
+            String playerName;
+            int failures;
+            try (PreparedStatement find = connection.prepareStatement("""
+                SELECT attempt_id, state, minecraft_uuid, player_name, code_entry_failures
+                FROM link_attempt WHERE code_digest = ?
+                """)) {
+                find.setBytes(1, codeDigest);
+                try (ResultSet row = find.executeQuery()) {
+                    if (!row.next()) {
+                        return CodeEntryResult.of(CodeEntryOutcome.NOT_FOUND);
+                    }
+                    attemptId = row.getString("attempt_id");
+                    state = row.getString("state");
+                    minecraftUuid = row.getString("minecraft_uuid");
+                    playerName = row.getString("player_name");
+                    failures = row.getInt("code_entry_failures");
+                }
+            }
+            if ("EXPIRED".equals(state)) {
+                return CodeEntryResult.of(CodeEntryOutcome.EXPIRED);
+            }
+            if (!"PENDING_CODE".equals(state)) {
+                // Already entered, linked, or cancelled: codes are single-use.
+                return CodeEntryResult.of(CodeEntryOutcome.INVALID_STATE);
+            }
+            boolean conflict = minecraftUuid == null
+                || mappingExists(connection, "minecraft_uuid", minecraftUuid)
+                || hasActiveAttemptForDiscord(connection, discordId);
+            if (conflict) {
+                return CodeEntryResult.of(registerCodeEntryFailure(
+                    connection, attemptId, failures, maxFailuresPerCode));
+            }
+            int updated;
+            try (PreparedStatement update = connection.prepareStatement("""
+                UPDATE link_attempt
+                SET initiator_discord_id = ?,
+                    state = 'AWAITING_DISCORD_CONFIRMATION',
+                    confirmation_expires_at = ?
+                WHERE attempt_id = ? AND state = 'PENDING_CODE'
+                  AND initiator_discord_id IS NULL
+                """)) {
+                update.setString(1, discordId);
+                update.setLong(2, confirmationExpiresAt.getEpochSecond());
+                update.setString(3, attemptId);
+                updated = update.executeUpdate();
+            }
+            if (updated != 1) {
+                return CodeEntryResult.of(CodeEntryOutcome.CONFLICT);
+            }
+            return new CodeEntryResult(CodeEntryOutcome.ENTERED, attemptId,
+                minecraftUuid, playerName, confirmationExpiresAt);
+        });
+    }
+
+    private static boolean hasActiveAttemptForDiscord(Connection connection, String discordId)
+        throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("""
+            SELECT 1 FROM link_attempt
+            WHERE initiator_discord_id = ?
+              AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+            """)) {
+            ps.setString(1, discordId);
+            try (ResultSet row = ps.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
+    private static CodeEntryOutcome registerCodeEntryFailure(
+        Connection connection, String attemptId, int failures, int maxFailuresPerCode)
+        throws SQLException {
+        int updated = failures + 1;
+        boolean exhaust = maxFailuresPerCode > 0 && updated >= maxFailuresPerCode;
+        try (PreparedStatement ps = connection.prepareStatement(exhaust
+            ? "UPDATE link_attempt SET code_entry_failures = ?, state = 'CANCELLED' WHERE attempt_id = ?"
+            : "UPDATE link_attempt SET code_entry_failures = ? WHERE attempt_id = ?")) {
+            ps.setInt(1, updated);
+            ps.setString(2, attemptId);
+            ps.executeUpdate();
+        }
+        return exhaust ? CodeEntryOutcome.TOO_MANY_FAILURES : CodeEntryOutcome.CONFLICT;
+    }
+
+    public CompletableFuture<Optional<ActiveAttempt>> findActiveAttemptByUuid(
+        String minecraftUuid, Instant now) {
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT attempt_id, initiator_discord_id, minecraft_uuid, player_name,
+                       state, created_at, code_expires_at, confirmation_expires_at
+                FROM link_attempt
+                WHERE minecraft_uuid = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                statement.setString(1, minecraftUuid);
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    long codeExp = row.getLong("code_expires_at");
+                    Instant codeExpiresAt = row.wasNull() ? null : Instant.ofEpochSecond(codeExp);
+                    long confExp = row.getLong("confirmation_expires_at");
+                    Instant confirmationExpiresAt = row.wasNull() ? null : Instant.ofEpochSecond(confExp);
+                    return Optional.of(new ActiveAttempt(
+                        row.getString("attempt_id"),
+                        row.getString("initiator_discord_id"),
+                        row.getString("minecraft_uuid"),
+                        row.getString("player_name"),
+                        row.getString("state"),
+                        Instant.ofEpochSecond(row.getLong("created_at")),
+                        codeExpiresAt,
+                        confirmationExpiresAt));
+                }
+            }
+        });
+    }
+
+    public record AttemptSnapshot(
+        String attemptId,
+        String initiatorDiscordId,
+        String minecraftUuid,
+        String playerName,
+        String state,
+        Instant confirmationExpiresAt) {
+    }
+
+    public CompletableFuture<Optional<AttemptSnapshot>> findAttemptSnapshot(String attemptId) {
+        return database.inWriteTransaction(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT attempt_id, initiator_discord_id, minecraft_uuid, player_name,
+                       state, confirmation_expires_at
+                FROM link_attempt WHERE attempt_id = ?
+                """)) {
+                statement.setString(1, attemptId);
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    long confExp = row.getLong("confirmation_expires_at");
+                    Instant confirmationExpiresAt = row.wasNull() ? null : Instant.ofEpochSecond(confExp);
+                    return Optional.of(new AttemptSnapshot(
+                        row.getString("attempt_id"),
+                        row.getString("initiator_discord_id"),
+                        row.getString("minecraft_uuid"),
+                        row.getString("player_name"),
+                        row.getString("state"),
+                        confirmationExpiresAt));
+                }
+            }
+        });
+    }
+
+    /** Cancels an active attempt only when {@code discordId} is its initiator. */
+    public CompletableFuture<Boolean> cancelAttemptForDiscord(
+        String attemptId, String discordId, Instant now) {
+        return database.inWriteTransaction(connection -> {
+            expireDueAttempts(connection, now.getEpochSecond());
+            try (PreparedStatement ps = connection.prepareStatement("""
+                UPDATE link_attempt SET state = 'CANCELLED'
+                WHERE attempt_id = ? AND initiator_discord_id = ?
+                  AND state IN ('PENDING_CODE', 'AWAITING_DISCORD_CONFIRMATION')
+                """)) {
+                ps.setString(1, attemptId);
+                ps.setString(2, discordId);
+                return ps.executeUpdate() == 1;
+            }
+        });
+    }
+
+    /** Player name recorded for the linked attempt of a Minecraft UUID, if any. */
+    public CompletableFuture<Optional<String>> findLinkedPlayerName(String minecraftUuid) {
+        return database.inWriteTransaction(connection -> {
+            try (PreparedStatement ps = connection.prepareStatement("""
+                SELECT player_name FROM link_attempt
+                WHERE minecraft_uuid = ? AND state = 'LINKED'
+                ORDER BY claim_time DESC LIMIT 1
+                """)) {
+                ps.setString(1, minecraftUuid);
+                try (ResultSet row = ps.executeQuery()) {
+                    return row.next() ? Optional.ofNullable(row.getString(1)) : Optional.empty();
+                }
+            }
+        });
+    }
+
     public record PermanentLink(String discordSnowflake, String minecraftUuid, Instant linkedAt) {
     }
 

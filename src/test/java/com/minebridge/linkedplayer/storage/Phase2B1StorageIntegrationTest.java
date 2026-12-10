@@ -217,7 +217,7 @@ class Phase2B1StorageIntegrationTest {
                 try (Statement st = connection.createStatement();
                      ResultSet rs = st.executeQuery(
                          "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
-                             + "('one_active_attempt_per_discord','one_active_claim_per_minecraft_uuid',"
+                             + "('one_active_attempt_per_discord','one_active_attempt_per_minecraft',"
                              + "'pending_code_expiry','confirmation_expiry')")) {
                     rs.next();
                     return rs.getInt(1);
@@ -232,7 +232,7 @@ class Phase2B1StorageIntegrationTest {
                     return rs.getInt(1);
                 }
             }).get(5, TimeUnit.SECONDS);
-            assertEquals(2, version);
+            assertEquals(3, version);
         }
     }
 
@@ -274,7 +274,7 @@ class Phase2B1StorageIntegrationTest {
                     return rs.getInt(1);
                 }
             }).get(5, TimeUnit.SECONDS);
-            assertEquals(2, version);
+            assertEquals(3, version);
         }
     }
 
@@ -325,9 +325,20 @@ class Phase2B1StorageIntegrationTest {
                 HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-nn.key")).secret());
             Instant now = Instant.ofEpochSecond(9_000);
 
+            // Schema v3 allows a NULL initiator (Minecraft-initiated attempts), so
+            // exercise NOT NULL propagation via permanent_links.minecraft_uuid.
+            assertTrue(repo.createPending("att-null-initiator", null, hmac.digest("000001"),
+                now, now.plusSeconds(300)).get(5, TimeUnit.SECONDS));
             ExecutionException ex = assertThrows(ExecutionException.class, () ->
-                repo.createPending("att-notnull", null, hmac.digest("NOTNULL12345"),
-                    now, now.plusSeconds(300)).get(5, TimeUnit.SECONDS));
+                db.inWriteTransaction(connection -> {
+                    try (PreparedStatement ps = connection.prepareStatement(
+                        "INSERT INTO permanent_links (discord_snowflake, minecraft_uuid, linked_at) VALUES (?, NULL, ?)")) {
+                        ps.setString(1, "100000000000000001");
+                        ps.setLong(2, now.getEpochSecond());
+                        ps.executeUpdate();
+                    }
+                    return null;
+                }).get(5, TimeUnit.SECONDS));
             assertTrue(ex.getCause() instanceof java.sql.SQLException);
         }
     }
@@ -717,7 +728,7 @@ class Phase2B1StorageIntegrationTest {
             }
             try (ResultSet rs = st.executeQuery(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
-                    + "('one_active_attempt_per_discord','one_active_claim_per_minecraft_uuid',"
+                    + "('one_active_attempt_per_discord','one_active_attempt_per_minecraft',"
                     + "'pending_code_expiry','confirmation_expiry')")) {
                 assertTrue(rs.next());
                 assertEquals(0, rs.getInt(1));
@@ -738,19 +749,19 @@ class Phase2B1StorageIntegrationTest {
                     return rs.getInt(1);
                 }
             }).get(5, TimeUnit.SECONDS);
-            assertEquals(2, version);
+            assertEquals(3, version);
             Integer schemaCount = retryDb.inWriteTransaction(connection -> {
                 try (Statement st = connection.createStatement();
                      ResultSet rs = st.executeQuery(
                          "SELECT COUNT(*) FROM sqlite_master WHERE name IN "
-                             + "('permanent_links','link_attempt','confirmation_audit','unlink_audit',"
-                             + "'one_active_attempt_per_discord','one_active_claim_per_minecraft_uuid',"
+                             + "('permanent_links','link_attempt','confirmation_audit','unlink_audit','audit_log','synced_bans',"
+                             + "'one_active_attempt_per_discord','one_active_attempt_per_minecraft',"
                              + "'pending_code_expiry','confirmation_expiry')")) {
                     rs.next();
                     return rs.getInt(1);
                 }
             }).get(5, TimeUnit.SECONDS);
-            assertEquals(8, schemaCount);
+            assertEquals(10, schemaCount);
         }
     }
 
@@ -783,7 +794,7 @@ class Phase2B1StorageIntegrationTest {
                 try (Statement st = connection.createStatement();
                      ResultSet rs = st.executeQuery(
                          "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
-                             + "('one_active_attempt_per_discord','one_active_claim_per_minecraft_uuid',"
+                             + "('one_active_attempt_per_discord','one_active_attempt_per_minecraft',"
                              + "'pending_code_expiry','confirmation_expiry')")) {
                     rs.next();
                     return rs.getInt(1);

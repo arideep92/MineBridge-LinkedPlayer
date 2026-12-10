@@ -6,11 +6,11 @@ depend:
   - MineBridge
 commands:
   linkedplayer:
-    description: Link or manage your Discord account
-    usage: /linkedplayer <redeem <code>|status|unlink>
+    description: Link or manage your Discord account (start with /linkedplayer link)
+    usage: /linkedplayer <link|status|unlink|help|redeem <code>>
 permissions:
   linkedplayer.redeem:
-    description: Allows redeeming a Discord linking code in Minecraft
+    description: Allows requesting a linking code (/linkedplayer link) and legacy code redemption
     default: true
   linkedplayer.status:
     description: Allows checking your Minecraft-Discord link status

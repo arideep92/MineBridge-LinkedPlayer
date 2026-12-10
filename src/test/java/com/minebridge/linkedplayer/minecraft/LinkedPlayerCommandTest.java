@@ -151,6 +151,155 @@ class LinkedPlayerCommandTest {
         assertFalse(spark.verify(player).authenticated());
     }
 
+
+    @Test
+    void linkShowsPrivateSixDigitCodeUsableInDiscord() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-link.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            List<Runnable> queue = new ArrayList<>();
+            CountDownLatch scheduled = new CountDownLatch(1);
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, defaultConfig(), service, new PremiumAuthProvider(), () -> true,
+                task -> { queue.add(task); scheduled.countDown(); });
+
+            UUID mcUuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, mcUuid, "Steve", true);
+            when(server.getPlayer(mcUuid)).thenReturn(player);
+
+            assertTrue(cmd.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "link" }));
+            assertTrue(scheduled.await(5, TimeUnit.SECONDS));
+            queue.forEach(Runnable::run);
+
+            org.mockito.ArgumentCaptor<String> captor =
+                org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(player, org.mockito.Mockito.atLeastOnce()).sendMessage(captor.capture());
+            String message = captor.getAllValues().stream()
+                .filter(m -> m.contains("Your linking code is:"))
+                .findFirst().orElseThrow();
+            String code = message.split("Your linking code is: ")[1].split("\\n")[0].trim();
+            assertTrue(code.matches("[0-9]{6}"), code);
+            assertTrue(message.contains("Discord DM"));
+            assertTrue(message.contains("expires"));
+
+            // The privately shown code is the real MC-first code.
+            var entered = service.enterCodeFromDiscord(code, "100000000000000555")
+                .get(5, TimeUnit.SECONDS);
+            assertEquals(LinkingService.EnterCodeResult.ENTERED, entered.result());
+        }
+    }
+
+    @Test
+    void linkReportsAlreadyLinkedPendingAndCooldown() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-link-conflicts.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, defaultConfig(), service, new PremiumAuthProvider(), () -> true,
+                Runnable::run);
+
+            // Pending attempt -> second /link conflicts (no new code).
+            UUID pendingUuid = UUID.randomUUID();
+            service.startLinkingFromMinecraft(pendingUuid, "Pending").get(5, TimeUnit.SECONDS);
+            Player pendingPlayer = mockOnlinePlayer(server, pendingUuid, "Pending", true);
+            when(server.getPlayer(pendingUuid)).thenReturn(pendingPlayer);
+            cmd.onCommand(pendingPlayer, mock(Command.class), "linkedplayer",
+                new String[] { "link" });
+            Thread.sleep(300);
+            verify(pendingPlayer).sendMessage(org.mockito.ArgumentMatchers.contains("already linked"));
+
+            // Already linked -> /link conflicts.
+            UUID linkedUuid = UUID.randomUUID();
+            var started = service.startLinkingFromMinecraft(linkedUuid, "Linked")
+                .get(5, TimeUnit.SECONDS);
+            var entered = service.enterCodeFromDiscord(started.rawCode(), "100000000000000556")
+                .get(5, TimeUnit.SECONDS);
+            service.confirmLinkingAttempt(entered.attemptId(), "100000000000000556")
+                .get(5, TimeUnit.SECONDS);
+            Player linkedPlayer = mockOnlinePlayer(server, linkedUuid, "Linked", true);
+            when(server.getPlayer(linkedUuid)).thenReturn(linkedPlayer);
+            cmd.onCommand(linkedPlayer, mock(Command.class), "linkedplayer",
+                new String[] { "link" });
+            Thread.sleep(300);
+            verify(linkedPlayer).sendMessage(org.mockito.ArgumentMatchers.contains("already linked"));
+
+            // Help lists the primary workflow.
+            cmd.onCommand(linkedPlayer, mock(Command.class), "linkedplayer",
+                new String[] { "help" });
+            verify(linkedPlayer).sendMessage(org.mockito.ArgumentMatchers.contains("/linkedplayer link"));
+        }
+    }
+
+    @Test
+    void linkCooldownAndDatabaseFailureAndAuthFailureAreHandled() throws Exception {
+        // Cooldown: minecraft-start limiter of 1/minute.
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-link-cooldown.db"))) {
+            db.initialize();
+            HmacDigestService hmac = new HmacDigestService(
+                HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-cooldown.key")).secret());
+            Clock clock = Clock.systemUTC();
+            LinkingService limited = new LinkingService(
+                new LinkAttemptRepository(db), hmac, new LinkingCodeGenerator(), clock,
+                new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock),
+                new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock),
+                Duration.ofMinutes(5), Duration.ofMinutes(5),
+                new SlidingWindowRateLimiter(1, Duration.ofMinutes(1), clock),
+                new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock),
+                5, 3, com.minebridge.linkedplayer.domain.AuditLogger.NOOP);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            java.util.List<com.minebridge.linkedplayer.domain.AuditEvent> audits =
+                new java.util.ArrayList<>();
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, defaultConfig(), limited, new PremiumAuthProvider(), () -> true,
+                Runnable::run, null, audits::add);
+
+            UUID mcUuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, mcUuid, "Steve", true);
+            when(server.getPlayer(mcUuid)).thenReturn(player);
+            cmd.onCommand(player, mock(Command.class), "linkedplayer", new String[] { "link" });
+            Thread.sleep(300);
+            cmd.onCommand(player, mock(Command.class), "linkedplayer", new String[] { "link" });
+            Thread.sleep(300);
+            verify(player).sendMessage(org.mockito.ArgumentMatchers.contains("too quickly"));
+
+            // Auth failure: offline-mode server under PREMIUM fails closed and
+            // is audit-logged with the command name.
+            when(server.getOnlineMode()).thenReturn(false);
+            cmd.onCommand(player, mock(Command.class), "linkedplayer", new String[] { "link" });
+            assertTrue(audits.stream().anyMatch(e ->
+                e.eventType().equals("AUTH_FAILURE") && e.detail().contains("command=link")));
+        }
+
+        // Database failure -> generic message, no exception escapes.
+        DatabaseManager failingDb = new DatabaseManager(tempDir.resolve("mc-link-dbfail.db"));
+        failingDb.initialize();
+        LinkingService failingService = newService(failingDb);
+        Server server = mock(Server.class);
+        when(server.getOnlineMode()).thenReturn(true);
+        JavaPlugin plugin = mockPlugin(server);
+        LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+            plugin, defaultConfig(), failingService, new PremiumAuthProvider(), () -> true,
+            Runnable::run);
+        failingDb.shutdown();
+        failingDb.close();
+        UUID mcUuid = UUID.randomUUID();
+        Player player = mockOnlinePlayer(server, mcUuid, "Steve", true);
+        when(server.getPlayer(mcUuid)).thenReturn(player);
+        cmd.onCommand(player, mock(Command.class), "linkedplayer", new String[] { "link" });
+        Thread.sleep(500);
+        verify(player).sendMessage(
+            "Unable to process your linking request right now. Please try again later.");
+    }
+
     private LinkingService newService(DatabaseManager db) throws Exception {
         HmacDigestService hmac = new HmacDigestService(
             HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-" + UUID.randomUUID() + ".key")).secret());

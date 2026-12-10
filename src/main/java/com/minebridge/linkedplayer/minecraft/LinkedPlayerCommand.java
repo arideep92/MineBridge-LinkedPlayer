@@ -2,7 +2,11 @@ package com.minebridge.linkedplayer.minecraft;
 
 import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.config.LinkedPlayerConfig;
+import com.minebridge.linkedplayer.domain.AuditEvent;
+import com.minebridge.linkedplayer.domain.AuditEvents;
+import com.minebridge.linkedplayer.domain.AuditLogger;
 import com.minebridge.linkedplayer.domain.LinkingService;
+import com.minebridge.linkedplayer.discord.RoleSyncService;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -35,6 +39,8 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
     private final PlayerAuthProvider authProvider;
     private final BooleanSupplier activeCheck;
     private final Executor mainThreadExecutor;
+    private final RoleSyncService roleSyncService;
+    private final AuditLogger auditLogger;
 
     public LinkedPlayerCommand(
         JavaPlugin plugin,
@@ -58,12 +64,27 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         PlayerAuthProvider authProvider,
         BooleanSupplier activeCheck,
         Executor mainThreadExecutor) {
+        this(plugin, config, linkingService, authProvider, activeCheck, mainThreadExecutor,
+            null, AuditLogger.NOOP);
+    }
+
+    public LinkedPlayerCommand(
+        JavaPlugin plugin,
+        LinkedPlayerConfig config,
+        LinkingService linkingService,
+        PlayerAuthProvider authProvider,
+        BooleanSupplier activeCheck,
+        Executor mainThreadExecutor,
+        RoleSyncService roleSyncService,
+        AuditLogger auditLogger) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.config = Objects.requireNonNull(config, "config");
         this.linkingService = Objects.requireNonNull(linkingService, "linkingService");
         this.authProvider = Objects.requireNonNull(authProvider, "authProvider");
         this.activeCheck = Objects.requireNonNull(activeCheck, "activeCheck");
         this.mainThreadExecutor = Objects.requireNonNull(mainThreadExecutor, "mainThreadExecutor");
+        this.roleSyncService = roleSyncService;
+        this.auditLogger = auditLogger == null ? AuditLogger.NOOP : auditLogger;
     }
 
     @Override
@@ -87,14 +108,78 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
 
         String subcommand = args[0].toLowerCase(Locale.ROOT);
         return switch (subcommand) {
+            case "link" -> handleLink(player);
             case "redeem" -> handleRedeem(player, args);
             case "status" -> handleStatus(player);
             case "unlink" -> handleUnlink(player);
+            case "help" -> {
+                sendHelp(player);
+                yield true;
+            }
             default -> {
                 sendUsage(player);
                 yield true;
             }
         };
+    }
+
+    private boolean handleLink(Player player) {
+        if (!player.hasPermission(config.redeemPermission())) {
+            player.sendMessage("You do not have permission to redeem a linking code.");
+            return true;
+        }
+        PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
+        if (!auth.authenticated()) {
+            auditAuthFailure(auth.identityUuid(), "link", auth.failureReason());
+            player.sendMessage(auth.failureReason());
+            return true;
+        }
+        UUID playerUuid = auth.identityUuid();
+        String playerName = player.getName();
+        // The six-digit code is delivered only via this player's private
+        // chat (deliverAsyncResult messages the player directly) and is
+        // never logged or broadcast.
+        CompletableFuture<LinkingService.StartLinkResult> future =
+            linkingService.startLinkingFromMinecraft(playerUuid, playerName);
+        deliverAsyncResult(playerUuid, future, result -> switch (result.status()) {
+            case CREATED -> "[MineBridge] Your linking code is: " + result.rawCode() + "\n"
+                + "Send this code to the MineBridge bot in Discord DM (use /link code <code>).\n"
+                + "This code expires in " + codeExpiryMinutes() + " minutes. "
+                + "Never share it with anyone else.";
+            case CONFLICT ->
+                "Your Minecraft account is already linked, or you already have a linking code. "
+                    + "Run /linkedplayer status, or /linkedplayer unlink first.";
+            case RATE_LIMITED ->
+                "You are requesting linking codes too quickly. Please wait a moment and try again.";
+            case INVALID_IDENTITY ->
+                "Your Minecraft identity could not be verified.";
+        });
+        return true;
+    }
+
+    private String codeExpiryMinutes() {
+        long seconds = config.codeLifetimeSeconds();
+        return Long.toString(Math.max(1, (seconds + 59) / 60));
+    }
+
+    private void auditAuthFailure(UUID uuid, String command, String reason) {
+        try {
+            auditLogger.record(new AuditEvent(AuditEvents.AUTH_FAILURE, AuditEvent.REJECTED,
+                null, uuid == null ? null : uuid.toString(), "MINECRAFT_SELF",
+                uuid == null ? null : uuid.toString(),
+                "command=" + command + (reason == null ? "" : ";reason=" + reason),
+                java.time.Instant.now()));
+        } catch (RuntimeException ignored) {
+            // Audit failures must never expose information or break the command.
+        }
+    }
+
+    private static void sendHelp(Player player) {
+        player.sendMessage("[MineBridge] Account linking\n"
+            + "/linkedplayer link - get a private 6-digit code to link in Discord\n"
+            + "/linkedplayer status - check your link status\n"
+            + "/linkedplayer unlink - unlink your accounts\n"
+            + "Then open Discord DM with the MineBridge bot and use /link code <code>.");
     }
 
     private boolean handleRedeem(Player player, String[] args) {
@@ -109,6 +194,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
 
         PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
         if (!auth.authenticated()) {
+            auditAuthFailure(auth.identityUuid(), "redeem", auth.failureReason());
             player.sendMessage(auth.failureReason());
             return true;
         }
@@ -141,6 +227,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
 
         PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
         if (!auth.authenticated()) {
+            auditAuthFailure(auth.identityUuid(), "status", auth.failureReason());
             player.sendMessage(auth.failureReason());
             return true;
         }
@@ -149,9 +236,15 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         deliverAsyncResult(playerUuid, linkingService.statusByMinecraft(playerUuid), status ->
             switch (status.state()) {
                 case LINKED ->
-                    "Your Minecraft account is currently linked to a Discord account.";
-                case PENDING, UNLINKED ->
-                    "Your Minecraft account is not currently linked to a Discord account.";
+                    "Your Minecraft account is currently linked to a Discord account"
+                        + (status.linkedAt() != null
+                            ? " since <t:" + status.linkedAt().getEpochSecond() + ":F>."
+                            : ".");
+                case PENDING ->
+                    "Your Minecraft account has a linking code waiting. In Discord, send it with "
+                        + "/link code <code> and press Confirm (codes expire soon).";
+                case UNLINKED ->
+                    "Your Minecraft account is not currently linked. Run /linkedplayer link to start.";
                 case INVALID_IDENTITY ->
                     "Your Minecraft identity could not be verified.";
             });
@@ -166,23 +259,47 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
 
         PlayerAuthProvider.AuthResult auth = authProvider.verify(player);
         if (!auth.authenticated()) {
+            auditAuthFailure(auth.identityUuid(), "unlink", auth.failureReason());
             player.sendMessage(auth.failureReason());
             return true;
         }
 
         UUID playerUuid = auth.identityUuid();
-        deliverAsyncResult(playerUuid, linkingService.unlinkByMinecraft(playerUuid), outcome ->
-            switch (outcome) {
-                case UNLINKED ->
-                    "Your Minecraft account has been unlinked from Discord.";
-                case CANCELLED_ACTIVE_ONLY ->
-                    "Your active linking request has been cancelled.";
-                case NOT_LINKED ->
-                    "Your Minecraft account is not currently linked.";
-                case INVALID_IDENTITY ->
-                    "Your Minecraft identity could not be verified.";
-            });
+        CompletableFuture<String> future = linkingService.statusByMinecraft(playerUuid)
+            .thenCompose(prior -> linkingService.unlinkByMinecraft(playerUuid)
+                .thenCompose(outcome -> switch (outcome) {
+                    case UNLINKED -> {
+                        String discordId = prior.discordUserId();
+                        if (roleSyncService != null && discordId != null) {
+                            yield roleSyncService.removeOnUnlink(discordId, playerUuid.toString())
+                                .thenApply(role -> "Your Minecraft account has been unlinked from Discord."
+                                    + roleSuffix(role));
+                        }
+                        yield CompletableFuture.completedFuture(
+                            "Your Minecraft account has been unlinked from Discord.");
+                    }
+                    case CANCELLED_ACTIVE_ONLY -> CompletableFuture.completedFuture(
+                        "Your active linking request has been cancelled.");
+                    case NOT_LINKED -> CompletableFuture.completedFuture(
+                        "Your Minecraft account is not currently linked.");
+                    case INVALID_IDENTITY -> CompletableFuture.completedFuture(
+                        "Your Minecraft identity could not be verified.");
+                }));
+        deliverAsyncResult(playerUuid, future, message -> message);
         return true;
+    }
+
+    private static String roleSuffix(RoleSyncService.RoleSyncResult role) {
+        if (role == null) {
+            return "";
+        }
+        return switch (role.status()) {
+            case REMOVED -> " Linked Discord role removed.";
+            case GRANTED, SKIPPED_DISABLED -> "";
+            case UNAVAILABLE -> " Discord role removal is currently unavailable "
+                + "(MineBridge Core role API missing); an administrator can review /link logs.";
+            case FAILED -> " Discord role removal failed; an administrator can review /link logs.";
+        };
     }
 
     private <T> void deliverAsyncResult(
@@ -218,7 +335,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
     }
 
     private static void sendUsage(Player player) {
-        player.sendMessage("Usage: /linkedplayer <redeem <code>|status|unlink>");
+        player.sendMessage("Usage: /linkedplayer <link|status|unlink|help>");
     }
 
     @Override
@@ -231,10 +348,11 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             return List.of();
         }
         String prefix = args[0].toLowerCase(Locale.ROOT);
-        return List.of("redeem", "status", "unlink").stream()
+        return List.of("link", "help", "status", "unlink", "redeem").stream()
             .filter(sub -> sub.startsWith(prefix))
             .filter(sub -> switch (sub) {
-                case "redeem" -> player.hasPermission(config.redeemPermission());
+                case "link", "redeem" -> player.hasPermission(config.redeemPermission());
+                case "help" -> true;
                 case "status" -> player.hasPermission(config.statusPermission());
                 case "unlink" -> player.hasPermission(config.unlinkPermission());
                 default -> false;

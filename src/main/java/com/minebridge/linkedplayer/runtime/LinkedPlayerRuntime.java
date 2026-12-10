@@ -2,20 +2,29 @@ package com.minebridge.linkedplayer.runtime;
 
 import com.minebridge.api.IntegrationMode;
 import com.minebridge.api.command.SlashCommandRegistrar;
+import com.minebridge.api.component.ComponentRegistrar;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.auth.PremiumAuthProvider;
 import com.minebridge.linkedplayer.auth.SparkLoginUnsupportedAuthProvider;
 import com.minebridge.linkedplayer.auth.TrustedProxyAuthProvider;
 import com.minebridge.linkedplayer.config.LinkedPlayerConfig;
+import com.minebridge.linkedplayer.discord.BanSyncService;
 import com.minebridge.linkedplayer.discord.DiscordLinkCommandRegistrar;
+import com.minebridge.linkedplayer.discord.RoleSyncService;
+import com.minebridge.linkedplayer.discord.UnavailableDiscordRoleGateway;
+import com.minebridge.linkedplayer.domain.AuditLogger;
 import com.minebridge.linkedplayer.domain.LinkingService;
 import com.minebridge.linkedplayer.domain.SlidingWindowRateLimiter;
 import com.minebridge.linkedplayer.minecraft.LinkedPlayerCommand;
 import com.minebridge.linkedplayer.security.HmacDigestService;
 import com.minebridge.linkedplayer.security.HmacSecretFile;
 import com.minebridge.linkedplayer.security.LinkingCodeGenerator;
+import com.minebridge.linkedplayer.minecraft.BukkitBanGateway;
+import com.minebridge.linkedplayer.storage.AuditLogRepository;
+import com.minebridge.linkedplayer.storage.DatabaseAuditLogger;
 import com.minebridge.linkedplayer.storage.DatabaseManager;
+import com.minebridge.linkedplayer.storage.SyncedBanRepository;
 import com.minebridge.linkedplayer.storage.LinkAttemptRepository;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -23,6 +32,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class LinkedPlayerRuntime {
@@ -40,6 +51,13 @@ public final class LinkedPlayerRuntime {
     private volatile LinkingService linkingService;
     private volatile DiscordLinkCommandRegistrar discordCommandRegistrar;
     private volatile SlashCommandRegistrar activeSlashRegistrar;
+    private volatile ComponentRegistrar activeComponentRegistrar;
+    private final AtomicBoolean componentsRegistered = new AtomicBoolean();
+    private volatile AuditLogRepository auditLogRepository;
+    private volatile AuditLogger auditLogger;
+    private volatile RoleSyncService roleSyncService;
+    private volatile BanSyncService banSyncService;
+    private volatile ScheduledExecutorService roleScheduler;
 
     public LinkedPlayerRuntime(JavaPlugin plugin, LinkedPlayerConfig config) {
         this.plugin = plugin;
@@ -69,6 +87,21 @@ public final class LinkedPlayerRuntime {
             database.initialize();
 
             Clock clock = Clock.systemUTC();
+            auditLogRepository = new AuditLogRepository(database);
+            auditLogger = new DatabaseAuditLogger(auditLogRepository, plugin.getLogger());
+            roleScheduler = Executors.newSingleThreadScheduledExecutor(runnable ->
+                Thread.ofPlatform().daemon(true).name("minebridge-linkedplayer-roles").unstarted(runnable));
+            roleSyncService = new RoleSyncService(
+                config.roleSyncEnabled(),
+                parseSnowflakeOrZero(config.roleGuildId()),
+                parseSnowflakeOrZero(config.linkedRoleId()),
+                config.removeRoleOnUnlink(),
+                config.roleSyncMaxRetries(),
+                1_000L,
+                new UnavailableDiscordRoleGateway(),
+                auditLogger,
+                clock,
+                roleScheduler);
             linkingService = new LinkingService(
                 repository,
                 digestService,
@@ -79,9 +112,51 @@ public final class LinkedPlayerRuntime {
                 new SlidingWindowRateLimiter(
                     config.minecraftRedeemPerMinute(), Duration.ofMinutes(1), clock),
                 Duration.ofSeconds(config.codeLifetimeSeconds()),
-                Duration.ofSeconds(config.confirmationLifetimeSeconds()));
+                Duration.ofSeconds(config.confirmationLifetimeSeconds()),
+                new SlidingWindowRateLimiter(
+                    config.minecraftRedeemPerMinute(), Duration.ofMinutes(1), clock),
+                new SlidingWindowRateLimiter(
+                    config.discordCodeEntryPerMinute(), Duration.ofMinutes(1), clock),
+                config.maxCodeGenerationAttempts(),
+                config.maxFailedEntriesPerCode(),
+                auditLogger);
+            banSyncService = new BanSyncService(
+                config.banSyncEnabled(),
+                parseSnowflakeOrZero(config.banSyncGuildId()),
+                config.banSyncAutoUnban(),
+                linkingService,
+                new SyncedBanRepository(database),
+                new BukkitBanGateway(plugin.getServer(),
+                    runnable -> plugin.getServer().getScheduler().runTask(plugin, runnable)),
+                auditLogger,
+                clock);
+            if (config.roleSyncEnabled()) {
+                plugin.getLogger().warning(
+                    "roles.enabled is true, but MineBridge Core exposes no Discord "
+                        + "role-management API to extensions yet. Role operations will "
+                        + "report UNAVAILABLE (never silently succeed) until Core adds one.");
+            }
+            if (config.banSyncEnabled()) {
+                plugin.getLogger().warning(
+                    "ban-sync.enabled is true, but MineBridge Core exposes no guild-ban "
+                        + "event API to extensions yet. No Discord bans will be received "
+                        + "or synchronized until Core adds one.");
+            }
+            if (config.auditRetentionDays() > 0) {
+                java.time.Instant cutoff = clock.instant()
+                    .minus(Duration.ofDays(config.auditRetentionDays()));
+                auditLogRepository.pruneOlderThan(cutoff).whenComplete((deleted, failure) -> {
+                    if (failure != null) {
+                        plugin.getLogger().warning(
+                            "Audit log pruning failed: " + failure.getMessage());
+                    }
+                });
+            }
             discordCommandRegistrar = new DiscordLinkCommandRegistrar(
                 linkingService,
+                roleSyncService,
+                auditLogRepository,
+                auditLogger,
                 plugin.getLogger(),
                 this::isActive);
 
@@ -111,7 +186,9 @@ public final class LinkedPlayerRuntime {
             throw new IllegalStateException("Command 'linkedplayer' is missing from plugin.yml");
         }
         LinkedPlayerCommand executor = new LinkedPlayerCommand(
-            plugin, config, linkingService, authProvider, this::isActive);
+            plugin, config, linkingService, authProvider, this::isActive,
+            runnable -> plugin.getServer().getScheduler().runTask(plugin, runnable),
+            roleSyncService, auditLogger);
         command.setExecutor(executor);
         command.setTabCompleter(executor);
     }
@@ -136,6 +213,21 @@ public final class LinkedPlayerRuntime {
             }
         }
         activeSlashRegistrar = null;
+        ComponentRegistrar componentRegistrar = activeComponentRegistrar;
+        if (componentRegistrar != null && discordCommandRegistrar != null
+            && componentsRegistered.compareAndSet(true, false)) {
+            try {
+                discordCommandRegistrar.unregisterComponents(componentRegistrar);
+            } catch (Throwable cleanupFailure) {
+                plugin.getLogger().warning(
+                    "Failed to unregister Discord components: " + cleanupFailure.getMessage());
+            }
+        }
+        activeComponentRegistrar = null;
+        ScheduledExecutorService scheduler = roleScheduler;
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+        }
 
         DatabaseManager db = database;
         if (db != null) {
@@ -164,6 +256,27 @@ public final class LinkedPlayerRuntime {
         if (slashCommandsRegistered.compareAndSet(false, true)) {
             discordCommandRegistrar.register(registrar);
         }
+        registerComponents(context);
+    }
+
+    private void registerComponents(MineBridgeExtensionContext context) {
+        try {
+            ComponentRegistrar registrar = context.getComponents();
+            if (registrar == null) {
+                plugin.getLogger().warning(
+                    "MineBridge context returned no component registrar; "
+                        + "Confirm/Cancel buttons are unavailable (use /link confirm).");
+                return;
+            }
+            activeComponentRegistrar = registrar;
+            if (componentsRegistered.compareAndSet(false, true)) {
+                discordCommandRegistrar.registerComponents(registrar);
+            }
+        } catch (UnsupportedOperationException | IllegalStateException unavailable) {
+            plugin.getLogger().warning(
+                "Discord components unavailable: " + unavailable.getMessage()
+                    + " Confirm/Cancel buttons disabled; /link confirm still works.");
+        }
     }
 
     public synchronized void extensionReload(MineBridgeExtensionContext context) {
@@ -175,6 +288,9 @@ public final class LinkedPlayerRuntime {
             if (slashCommandsRegistered.compareAndSet(true, false) && activeSlashRegistrar != null) {
                 discordCommandRegistrar.unregister(activeSlashRegistrar);
             }
+            if (componentsRegistered.compareAndSet(true, false) && activeComponentRegistrar != null) {
+                discordCommandRegistrar.unregisterComponents(activeComponentRegistrar);
+            }
             throw new IllegalStateException(
                 "MineBridge-LinkedPlayer slash commands require MineBridge-Core BOT mode "
                     + "(or HYBRID mode), but MineBridge-Core is configured in WEBHOOK mode.");
@@ -183,6 +299,18 @@ public final class LinkedPlayerRuntime {
         activeSlashRegistrar = registrar;
         if (slashCommandsRegistered.compareAndSet(false, true)) {
             discordCommandRegistrar.register(registrar);
+        }
+        registerComponents(context);
+    }
+
+    private static long parseSnowflakeOrZero(String value) {
+        if (value == null || value.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
         }
     }
 
@@ -216,5 +344,17 @@ public final class LinkedPlayerRuntime {
 
     public PlayerAuthProvider authProvider() {
         return authProvider;
+    }
+
+    public AuditLogRepository auditLogRepository() {
+        return auditLogRepository;
+    }
+
+    public RoleSyncService roleSyncService() {
+        return roleSyncService;
+    }
+
+    public BanSyncService banSyncService() {
+        return banSyncService;
     }
 }

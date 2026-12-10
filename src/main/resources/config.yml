@@ -13,8 +13,22 @@ auth:
   mode: PREMIUM
 
 linking:
+  # Six-digit code lifetime. Five minutes is the recommended default:
+  # long enough to switch to Discord, short enough to limit guessing.
   code-lifetime-seconds: 300
+  # Window to press Confirm after entering the code in Discord.
   confirmation-lifetime-seconds: 300
+  # How many fresh codes to generate if a generated code collides with an
+  # existing code digest before giving up.
+  max-code-generation-attempts: 5
+
+verification:
+  # Per-Discord-user limit on /link code entries per minute. Guessing a
+  # six-digit code is also bounded by its 5-minute expiry.
+  code-entry-per-minute: 5
+  # A code whose digest was entered but rejected for conflicts this many
+  # times is cancelled and can never be used again. 0 = no per-code limit.
+  max-failed-entries-per-code: 3
 
 permissions:
   redeem: linkedplayer.redeem
@@ -24,6 +38,38 @@ permissions:
 rate-limit:
   discord-start-per-minute: 5
   minecraft-redeem-per-minute: 5
+
+# Discord role synchronization (optional).
+# Grants linked-role-id to a Discord user after a successful link and
+# removes it on unlink (if remove-on-unlink is true).
+# NOTE: MineBridge Core currently exposes no role-management API to
+# extensions, so with the current Core the production gateway reports
+# UNAVAILABLE and no role is ever silently granted or removed. Status
+# surfaces and the audit log show this explicitly.
+roles:
+  enabled: false
+  guild-id: ""
+  linked-role-id: ""
+  remove-on-unlink: true
+  max-retries: 3
+
+# Persistent audit log (see /link logs). Events older than this many days
+# are pruned at startup. 0 = keep forever.
+audit:
+  retention-days: 90
+
+# Discord-to-Minecraft ban synchronization (optional, disabled by default).
+# When a user is banned from ban-sync.guild-id, the linked authenticated
+# Minecraft UUID is banned. Only bans this extension created are ever
+# auto-removed, and only when auto-unban is true.
+# WARNING (auto-unban): unbanning on Discord unban assumes the Discord
+# decision is authoritative; a mistaken Discord unban also unbans Minecraft.
+# NOTE: MineBridge Core currently exposes no guild-ban event API to
+# extensions, so the production gateway reports UNAVAILABLE.
+ban-sync:
+  enabled: false
+  guild-id: ""
+  auto-unban: false
 
 database:
   file: linked-player.db

@@ -141,7 +141,8 @@ class LinkedPlayerExtensionLifecycleTest {
 
         ArgumentCaptor<MineBridgeExtension> captor = ArgumentCaptor.forClass(MineBridgeExtension.class);
         verify(bootstrap).register(any(ExtensionDescriptor.class), captor.capture(),
-            eq(MineBridgeCapability.SLASH_COMMANDS));
+            eq(MineBridgeCapability.SLASH_COMMANDS),
+            eq(MineBridgeCapability.INTERACTIVE_COMPONENTS));
         MineBridgeExtension registered = captor.getValue();
         assertSame(extension, registered);
 
@@ -161,7 +162,8 @@ class LinkedPlayerExtensionLifecycleTest {
         MineBridgeBootstrap bootstrap = mock(MineBridgeBootstrap.class);
         doThrow(new IllegalStateException("registration failed"))
             .when(bootstrap).register(any(ExtensionDescriptor.class), any(MineBridgeExtension.class),
-                eq(MineBridgeCapability.SLASH_COMMANDS));
+                eq(MineBridgeCapability.SLASH_COMMANDS),
+                eq(MineBridgeCapability.INTERACTIVE_COMPONENTS));
 
         extension.attachRuntime(runtime);
         assertThrows(IllegalStateException.class, () -> extension.register(bootstrap));
