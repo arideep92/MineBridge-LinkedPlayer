@@ -1,0 +1,185 @@
+package com.minebridge.linkedplayer.minecraft;
+
+import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
+import com.minebridge.linkedplayer.auth.PremiumAuthProvider;
+import com.minebridge.linkedplayer.auth.SparkLoginUnsupportedAuthProvider;
+import com.minebridge.linkedplayer.config.LinkedPlayerConfig;
+import com.minebridge.linkedplayer.domain.LinkingService;
+import com.minebridge.linkedplayer.domain.SlidingWindowRateLimiter;
+import com.minebridge.linkedplayer.security.HmacDigestService;
+import com.minebridge.linkedplayer.security.HmacSecretFile;
+import com.minebridge.linkedplayer.security.LinkingCodeGenerator;
+import com.minebridge.linkedplayer.storage.DatabaseManager;
+import com.minebridge.linkedplayer.storage.LinkAttemptRepository;
+import org.bukkit.Server;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class LinkedPlayerCommandTest {
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void consoleAndPermissionDeniedAreRejectedBeforeService() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-perms.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            LinkedPlayerConfig config = defaultConfig();
+            JavaPlugin plugin = mockPlugin(mock(Server.class));
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, config, service, new PremiumAuthProvider(), () -> true, Runnable::run);
+
+            CommandSender console = mock(CommandSender.class);
+            cmd.onCommand(console, mock(Command.class), "linkedplayer", new String[] { "redeem", "ABCD" });
+            verify(console).sendMessage("This command can only be executed by an online player.");
+
+            Player noPerm = mock(Player.class);
+            when(noPerm.hasPermission("linkedplayer.redeem")).thenReturn(false);
+            cmd.onCommand(noPerm, mock(Command.class), "linkedplayer", new String[] { "redeem", "ABCD" });
+            verify(noPerm).sendMessage("You do not have permission to redeem a linking code.");
+        }
+    }
+
+    @Test
+    void validRedemptionInvalidCodeAndDisconnectAreHandledAsynchronously() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-redeem.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            LinkedPlayerConfig config = defaultConfig();
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+
+            List<Runnable> mainThreadQueue = new ArrayList<>();
+            CountDownLatch scheduled = new CountDownLatch(1);
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, config, service, new PremiumAuthProvider(), () -> true,
+                task -> {
+                    mainThreadQueue.add(task);
+                    scheduled.countDown();
+                });
+
+            LinkingService.StartLinkResult started =
+                service.startLinking("100000000000000777").get(5, TimeUnit.SECONDS);
+
+            UUID mcUuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, mcUuid, "Steve", true);
+            when(server.getPlayer(mcUuid)).thenReturn(player);
+
+            // onCommand returns immediately without blocking on SQLite.
+            assertTrue(cmd.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "redeem", started.rawCode() }));
+            assertTrue(scheduled.await(5, TimeUnit.SECONDS));
+            mainThreadQueue.forEach(Runnable::run);
+            verify(player).sendMessage("Code accepted! Return to Discord and run /link confirm to finish linking.");
+
+            // Invalid code returns generic message.
+            mainThreadQueue.clear();
+            CountDownLatch invalidScheduled = new CountDownLatch(1);
+            LinkedPlayerCommand cmd2 = new LinkedPlayerCommand(
+                plugin, config, service, new PremiumAuthProvider(), () -> true,
+                task -> {
+                    mainThreadQueue.add(task);
+                    invalidScheduled.countDown();
+                });
+            cmd2.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "redeem", "BAD" });
+            assertTrue(invalidScheduled.await(5, TimeUnit.SECONDS));
+            mainThreadQueue.forEach(Runnable::run);
+            verify(player).sendMessage("That linking code is invalid, expired, or unavailable.");
+
+            // Disconnected player before async callback completes receives no message.
+            mainThreadQueue.clear();
+            CountDownLatch disconnectScheduled = new CountDownLatch(1);
+            UUID disconnectedUuid = UUID.randomUUID();
+            Player disconnecting = mockOnlinePlayer(server, disconnectedUuid, "Alex", true);
+            when(server.getPlayer(disconnectedUuid)).thenReturn(null);
+            LinkedPlayerCommand cmd3 = new LinkedPlayerCommand(
+                plugin, config, service, new PremiumAuthProvider(), () -> true,
+                task -> {
+                    mainThreadQueue.add(task);
+                    disconnectScheduled.countDown();
+                });
+            cmd3.onCommand(disconnecting, mock(Command.class), "linkedplayer",
+                new String[] { "status" });
+            assertTrue(disconnectScheduled.await(5, TimeUnit.SECONDS));
+            mainThreadQueue.forEach(Runnable::run);
+            verify(disconnecting, never()).sendMessage(anyString());
+        }
+    }
+
+    @Test
+    void offlineServerUnderPremiumAndSparkLoginFailClosed() {
+        Server offlineServer = mock(Server.class);
+        when(offlineServer.getOnlineMode()).thenReturn(false);
+
+        PremiumAuthProvider premium = new PremiumAuthProvider();
+        assertThrows(IllegalStateException.class, () -> premium.validateStartup(offlineServer));
+
+        Player player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
+        when(player.getServer()).thenReturn(offlineServer);
+        PlayerAuthProvider.AuthResult offlineResult = premium.verify(player);
+        assertFalse(offlineResult.authenticated());
+
+        SparkLoginUnsupportedAuthProvider spark = new SparkLoginUnsupportedAuthProvider();
+        assertThrows(IllegalStateException.class, () -> spark.validateStartup(offlineServer));
+        assertFalse(spark.verify(player).authenticated());
+    }
+
+    private LinkingService newService(DatabaseManager db) throws Exception {
+        HmacDigestService hmac = new HmacDigestService(
+            HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-" + UUID.randomUUID() + ".key")).secret());
+        Clock clock = Clock.systemUTC();
+        return new LinkingService(
+            new LinkAttemptRepository(db), hmac, new LinkingCodeGenerator(), clock,
+            new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock),
+            new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock));
+    }
+
+    private static LinkedPlayerConfig defaultConfig() {
+        return new LinkedPlayerConfig(
+            true, 300, 300, "linked-player.db", 5000, "hmac.key");
+    }
+
+    private static JavaPlugin mockPlugin(Server server) {
+        JavaPlugin plugin = mock(JavaPlugin.class);
+        when(plugin.getServer()).thenReturn(server);
+        when(plugin.getLogger()).thenReturn(Logger.getLogger("test"));
+        return plugin;
+    }
+
+    private static Player mockOnlinePlayer(Server server, UUID uuid, String name, boolean perm) {
+        Player player = mock(Player.class);
+        when(player.getUniqueId()).thenReturn(uuid);
+        when(player.getName()).thenReturn(name);
+        when(player.isOnline()).thenReturn(true);
+        when(player.getServer()).thenReturn(server);
+        when(player.hasPermission(anyString())).thenReturn(perm);
+        return player;
+    }
+}

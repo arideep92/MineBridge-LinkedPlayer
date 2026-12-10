@@ -4,3 +4,17 @@ version: 1.0.0-SNAPSHOT
 api-version: '1.21'
 depend:
   - MineBridge
+commands:
+  linkedplayer:
+    description: Link or manage your Discord account
+    usage: /linkedplayer <redeem <code>|status|unlink>
+permissions:
+  linkedplayer.redeem:
+    description: Allows redeeming a Discord linking code in Minecraft
+    default: true
+  linkedplayer.status:
+    description: Allows checking your Minecraft-Discord link status
+    default: true
+  linkedplayer.unlink:
+    description: Allows unlinking your Minecraft account from Discord
+    default: true

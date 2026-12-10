@@ -101,3 +101,45 @@ intentionally via identity-scoped rate limiting (`SlidingWindowRateLimiter`),
 60-bit cryptographically random linking codes (`LinkingCodeGenerator`), and
 server-side HMAC-SHA256 digest verification. This is an intentional design
 decision, not an unfinished schema feature.
+
+## Installation & Usage (MVP)
+
+### Requirements
+- **Paper / Spigot**: `1.21+` (`api-version: '1.21'`)
+- **Java**: `21`
+- **MineBridge-Core**: Required plugin dependency (`depend: [MineBridge]`), running in **BOT** (or **HYBRID**) mode.
+  - `WEBHOOK` mode is **not** supported because Discord slash-command interactions require a Discord gateway bot. Startup/enable fails closed if MineBridge-Core is in `WEBHOOK` mode.
+
+### Building the JAR
+```bash
+./gradlew clean build
+```
+Output shaded JAR:
+`build/libs/MineBridge-LinkedPlayer-1.0.0-SNAPSHOT-all.jar`
+(Note: `MineBridge-API` and `Paper-API` are `compileOnly` and are not shaded into the extension JAR.)
+
+### Installation
+1. Install `MineBridge-Core` in your server's `plugins/` folder and configure it in `BOT` mode with `applications.commands` scope enabled on the bot.
+2. Copy `build/libs/MineBridge-LinkedPlayer-1.0.0-SNAPSHOT-all.jar` into `plugins/`.
+3. Start the server once to generate `plugins/MineBridge-LinkedPlayer/config.yml`, `linked-player.db`, and `hmac.key`.
+
+### Configuration (`plugins/MineBridge-LinkedPlayer/config.yml`)
+- `security.require-online-mode` (default `true`): Must be `true` for Mojang `online-mode=true` servers.
+- `auth.mode` (default `PREMIUM`):
+  - `PREMIUM`: Requires `online-mode=true` on the Paper server; uses the Mojang-authenticated UUID.
+  - `TRUSTED_PROXY`: Requires `security.require-online-mode: false`; trusts proxy-forwarded UUIDs only when behind Velocity modern forwarding and firewall/network isolation.
+  - `SPARK_LOGIN`: Fails closed in this MVP because Spark Login's public API is not bundled. Do not use until a verified Spark Login adapter is added.
+- **Bedrock / Floodgate**: Not supported in this MVP (no Floodgate API dependency is bundled).
+- `linking.code-lifetime-seconds` (default `300`): Lifetime of generated `/link start` codes.
+- `linking.confirmation-lifetime-seconds` (default `300`): Lifetime for `/link confirm` after in-game redemption.
+- `permissions.redeem` (`linkedplayer.redeem`), `permissions.status` (`linkedplayer.status`), `permissions.unlink` (`linkedplayer.unlink`).
+- `rate-limit.discord-start-per-minute` (`5`), `rate-limit.minecraft-redeem-per-minute` (`5`).
+- `database.file` (`linked-player.db`), `hmac.secret-file` (`hmac.key`): Stored inside `plugins/MineBridge-LinkedPlayer/`.
+
+### End-to-End Linking Workflow
+1. **Discord**: Run `/link start` — receives an ephemeral linking code.
+2. **Minecraft**: Run `/linkedplayer redeem <code>` — claims the code asynchronously.
+3. **Discord**: Run `/link confirm` — atomically creates the permanent link.
+4. **Status / Unlink**:
+   - Discord: `/link status`, `/link unlink`
+   - Minecraft: `/linkedplayer status`, `/linkedplayer unlink`

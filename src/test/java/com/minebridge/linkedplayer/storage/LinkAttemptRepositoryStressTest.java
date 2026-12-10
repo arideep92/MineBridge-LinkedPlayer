@@ -1,5 +1,7 @@
 package com.minebridge.linkedplayer.storage;
 
+import com.minebridge.linkedplayer.domain.LinkingService;
+import com.minebridge.linkedplayer.domain.SlidingWindowRateLimiter;
 import com.minebridge.linkedplayer.security.HmacDigestService;
 import com.minebridge.linkedplayer.security.HmacSecretFile;
 import com.minebridge.linkedplayer.security.LinkingCodeGenerator;
@@ -12,6 +14,8 @@ import java.nio.file.Path;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -213,19 +218,50 @@ class LinkAttemptRepositoryStressTest {
     @Test
     void rawLinkingCodesNeverAppearInSqliteDatabaseFile() throws Exception {
         Path dbPath = tempDir.resolve("no-raw-codes.db");
-        String rawCode = "UNIQ-RAW-CODE-9876";
-        try (DatabaseManager db = new DatabaseManager(dbPath)) {
+        String rawCode;
+        DatabaseManager db = new DatabaseManager(dbPath);
+        try {
             db.initialize();
             LinkAttemptRepository repo = new LinkAttemptRepository(db);
             HmacDigestService hmac = new HmacDigestService(
                 HmacSecretFile.loadOrCreate(tempDir.resolve("hmac.key")).secret());
-            Instant now = Instant.ofEpochSecond(4_000);
-            assertTrue(repo.createPending("att-raw", "discord-raw", hmac.digest(rawCode), now, now.plusSeconds(300))
-                .get(5, TimeUnit.SECONDS));
+            Clock clock = Clock.systemUTC();
+            LinkingService service = new LinkingService(
+                repo,
+                hmac,
+                new LinkingCodeGenerator(),
+                clock,
+                new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock),
+                new SlidingWindowRateLimiter(10, Duration.ofMinutes(1), clock));
+
+            LinkingService.StartLinkResult started =
+                service.startLinking("100000000000000123").get(5, TimeUnit.SECONDS);
+            assertEquals(LinkingService.StartLinkStatus.CREATED, started.status());
+            rawCode = started.rawCode();
+            // Only the HMAC digest is persisted for the attempt.
+            byte[] storedDigest = db.inWriteTransaction(connection -> {
+                try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT code_digest FROM link_attempt WHERE initiator_discord_id = ?")) {
+                    ps.setString(1, "100000000000000123");
+                    try (ResultSet rs = ps.executeQuery()) {
+                        return rs.next() ? rs.getBytes(1) : null;
+                    }
+                }
+            }).get(5, TimeUnit.SECONDS);
+            assertTrue(storedDigest != null
+                && java.security.MessageDigest.isEqual(storedDigest, hmac.digest(rawCode)));
+        } finally {
+            db.close();
         }
+        assertNull(db.cleanupFailure());
 
         byte[] dbBytes = Files.readAllBytes(dbPath);
-        String dbText = new String(dbBytes, StandardCharsets.ISO_8859_1);
-        assertFalse(dbText.contains(rawCode));
+        assertFalse(new String(dbBytes, StandardCharsets.ISO_8859_1).contains(rawCode));
+
+        Path walPath = Path.of(dbPath + "-wal");
+        if (Files.exists(walPath)) {
+            byte[] walBytes = Files.readAllBytes(walPath);
+            assertFalse(new String(walBytes, StandardCharsets.ISO_8859_1).contains(rawCode));
+        }
     }
 }

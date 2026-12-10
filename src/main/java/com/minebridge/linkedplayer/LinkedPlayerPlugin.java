@@ -51,6 +51,7 @@ public final class LinkedPlayerPlugin extends JavaPlugin {
             if (runtime == null) {
                 startRuntime();
             }
+            runtime.registerMinecraftCommands();
 
             if (extension == null) {
                 getLogger().warning(

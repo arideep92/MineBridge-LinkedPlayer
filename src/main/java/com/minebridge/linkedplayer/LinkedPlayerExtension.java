@@ -3,6 +3,7 @@ package com.minebridge.linkedplayer;
 import com.minebridge.api.ApiVersion;
 import com.minebridge.api.extension.ExtensionDescriptor;
 import com.minebridge.api.extension.MineBridgeBootstrap;
+import com.minebridge.api.extension.MineBridgeCapability;
 import com.minebridge.api.extension.MineBridgeExtension;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.runtime.LinkedPlayerRuntime;
@@ -24,7 +25,7 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
             .description("Secure Minecraft-Discord account linking")
             .build();
 
-        bootstrap.register(descriptor, this);
+        bootstrap.register(descriptor, this, MineBridgeCapability.SLASH_COMMANDS);
     }
 
     public synchronized void attachRuntime(LinkedPlayerRuntime runtime) {

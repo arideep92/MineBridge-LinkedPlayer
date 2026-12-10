@@ -1,11 +1,29 @@
 # Minecraft UUID security:
-# Keep this false only behind authenticated proxy forwarding and network isolation.
+# Keep this true for online-mode=true servers.
+# Set to false ONLY behind authenticated proxy forwarding (Velocity modern forwarding)
+# with network isolation, and set auth.mode to TRUSTED_PROXY.
 security:
   require-online-mode: true
+
+auth:
+  # Supported modes:
+  #   PREMIUM       - Requires Paper/Spigot online-mode=true (recommended)
+  #   TRUSTED_PROXY - Requires security.require-online-mode=false behind Velocity/proxy forwarding
+  #   SPARK_LOGIN   - Fail-closed placeholder (Spark Login API is not bundled in this MVP)
+  mode: PREMIUM
 
 linking:
   code-lifetime-seconds: 300
   confirmation-lifetime-seconds: 300
+
+permissions:
+  redeem: linkedplayer.redeem
+  status: linkedplayer.status
+  unlink: linkedplayer.unlink
+
+rate-limit:
+  discord-start-per-minute: 5
+  minecraft-redeem-per-minute: 5
 
 database:
   file: linked-player.db

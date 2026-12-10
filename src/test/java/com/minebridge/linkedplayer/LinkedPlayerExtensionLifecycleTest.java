@@ -2,6 +2,7 @@ package com.minebridge.linkedplayer;
 
 import com.minebridge.api.extension.ExtensionDescriptor;
 import com.minebridge.api.extension.MineBridgeBootstrap;
+import com.minebridge.api.extension.MineBridgeCapability;
 import com.minebridge.api.extension.MineBridgeExtension;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.runtime.LinkedPlayerRuntime;
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -138,7 +140,8 @@ class LinkedPlayerExtensionLifecycleTest {
         extension.register(bootstrap);
 
         ArgumentCaptor<MineBridgeExtension> captor = ArgumentCaptor.forClass(MineBridgeExtension.class);
-        verify(bootstrap).register(any(ExtensionDescriptor.class), captor.capture());
+        verify(bootstrap).register(any(ExtensionDescriptor.class), captor.capture(),
+            eq(MineBridgeCapability.SLASH_COMMANDS));
         MineBridgeExtension registered = captor.getValue();
         assertSame(extension, registered);
 
@@ -157,7 +160,8 @@ class LinkedPlayerExtensionLifecycleTest {
         LinkedPlayerRuntime runtime = mock(LinkedPlayerRuntime.class);
         MineBridgeBootstrap bootstrap = mock(MineBridgeBootstrap.class);
         doThrow(new IllegalStateException("registration failed"))
-            .when(bootstrap).register(any(ExtensionDescriptor.class), any(MineBridgeExtension.class));
+            .when(bootstrap).register(any(ExtensionDescriptor.class), any(MineBridgeExtension.class),
+                eq(MineBridgeCapability.SLASH_COMMANDS));
 
         extension.attachRuntime(runtime);
         assertThrows(IllegalStateException.class, () -> extension.register(bootstrap));
