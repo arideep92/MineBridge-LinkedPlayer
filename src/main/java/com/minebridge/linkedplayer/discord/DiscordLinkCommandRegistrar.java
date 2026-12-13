@@ -67,6 +67,7 @@ public final class DiscordLinkCommandRegistrar {
 
     private final LinkingService linkingService;
     private final RoleSyncService roleSyncService;
+    private final boolean banSyncEnabled;
     private final AuditLogRepository auditLogRepository;
     private final AuditLogger auditLogger;
     private final Logger logger;
@@ -79,8 +80,21 @@ public final class DiscordLinkCommandRegistrar {
         AuditLogger auditLogger,
         Logger logger,
         BooleanSupplier activeCheck) {
+        this(linkingService, roleSyncService, false, auditLogRepository, auditLogger,
+            logger, activeCheck);
+    }
+
+    public DiscordLinkCommandRegistrar(
+        LinkingService linkingService,
+        RoleSyncService roleSyncService,
+        boolean banSyncEnabled,
+        AuditLogRepository auditLogRepository,
+        AuditLogger auditLogger,
+        Logger logger,
+        BooleanSupplier activeCheck) {
         this.linkingService = Objects.requireNonNull(linkingService, "linkingService");
         this.roleSyncService = Objects.requireNonNull(roleSyncService, "roleSyncService");
+        this.banSyncEnabled = banSyncEnabled;
         this.auditLogRepository = auditLogRepository; // nullable: compat constructor
         this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger");
         this.logger = Objects.requireNonNull(logger, "logger");
@@ -495,21 +509,25 @@ public final class DiscordLinkCommandRegistrar {
     }
 
     private CompletableFuture<String> roleSyncStatusLine(String discordId) {
+        CompletableFuture<String> roleFuture;
         if (!roleSyncService.isEnabled()) {
-            return CompletableFuture.completedFuture("Role sync: Not enabled");
+            roleFuture = CompletableFuture.completedFuture("Role sync: Not enabled");
+        } else if (auditLogRepository == null) {
+            roleFuture = CompletableFuture.completedFuture("Role sync: Unknown");
+        } else {
+            roleFuture = auditLogRepository.findLatestRoleSync(discordId)
+                .thenApply(latest -> latest.map(entry -> switch (entry.result()) {
+                    case AuditEvent.SUCCESS -> entry.detail() != null
+                        && entry.detail().startsWith("remove:")
+                        ? "Role sync: Removed" : "Role sync: Granted";
+                    case AuditEvent.UNAVAILABLE -> "Role sync: Unavailable (Core API missing)";
+                    case AuditEvent.FAILED -> "Role sync: Failed (see /link logs)";
+                    default -> "Role sync: " + entry.result();
+                }).orElse("Role sync: Pending"));
         }
-        if (auditLogRepository == null) {
-            return CompletableFuture.completedFuture("Role sync: Unknown");
-        }
-        return auditLogRepository.findLatestRoleSync(discordId)
-            .thenApply(latest -> latest.map(entry -> switch (entry.result()) {
-                case AuditEvent.SUCCESS -> entry.detail() != null
-                    && entry.detail().startsWith("remove:")
-                    ? "Role sync: Removed" : "Role sync: Granted";
-                case AuditEvent.UNAVAILABLE -> "Role sync: Unavailable (Core API missing)";
-                case AuditEvent.FAILED -> "Role sync: Failed (see /link logs)";
-                default -> "Role sync: " + entry.result();
-            }).orElse("Role sync: Pending"));
+        return roleFuture.thenApply(roleLine -> banSyncEnabled
+            ? roleLine + "\nBan sync: Unavailable (Core ban-event API missing)"
+            : roleLine);
     }
 
     private CompletionStage<Void> handleEphemeral(

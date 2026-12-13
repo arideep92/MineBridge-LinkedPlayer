@@ -569,4 +569,40 @@ class DiscordLinkCommandRegistrarTest {
         when(ctx.getIntegerOption("page")).thenReturn(java.util.OptionalLong.empty());
         return ctx;
     }
+
+    @Test
+    void statusDisplaysUnavailableRoleAndBanSyncIntegrations() throws Exception {
+        Fixture f = newFixture("discord-status-unavailable");
+        try (DatabaseManager db = f.db()) {
+            RoleSyncService unavailableRoleSync = new RoleSyncService(
+                true, GUILD_ID, 100000000000000999L, true, 0, 0,
+                new UnavailableDiscordRoleGateway(),
+                new DatabaseAuditLogger(f.auditRepo(), Logger.getLogger("test")),
+                Clock.systemUTC(), Executors.newSingleThreadScheduledExecutor());
+            DiscordLinkCommandRegistrar registrar = new DiscordLinkCommandRegistrar(
+                f.service(), unavailableRoleSync, true, f.auditRepo(),
+                new DatabaseAuditLogger(f.auditRepo(), Logger.getLogger("test")),
+                Logger.getLogger("test"), () -> true);
+            SlashCommandDefinition def = registrar.buildDefinition();
+
+            UUID mcUuid = UUID.randomUUID();
+            var started = f.service().startLinkingFromMinecraft(mcUuid, "Alex").get(5, TimeUnit.SECONDS);
+            var entered = f.service().enterCodeFromDiscord(started.rawCode(), Long.toString(DISCORD_USER_ID))
+                .get(5, TimeUnit.SECONDS);
+            f.service().confirmLinkingAttempt(entered.attemptId(), Long.toString(DISCORD_USER_ID))
+                .get(5, TimeUnit.SECONDS);
+            unavailableRoleSync.grantOnLink(Long.toString(DISCORD_USER_ID), mcUuid.toString())
+                .get(5, TimeUnit.SECONDS);
+
+            InteractionResponder responder = mockResponder();
+            SlashCommandContext ctx = mockContext(DISCORD_USER_ID, responder);
+            findSubcommand(def, "status").getHandler().handle(ctx)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            CommandReply reply = captureEdit(responder);
+            assertTrue(reply.getContent().contains("Minecraft username: Alex"));
+            assertTrue(reply.getContent().contains(mcUuid.toString()));
+            assertTrue(reply.getContent().contains("Role sync: Unavailable"));
+            assertTrue(reply.getContent().contains("Ban sync: Unavailable"));
+        }
+    }
 }

@@ -1,6 +1,6 @@
 name: MineBridge-LinkedPlayer
 main: com.minebridge.linkedplayer.LinkedPlayerPlugin
-version: 1.0.0-SNAPSHOT
+version: 1.0.0
 api-version: '1.21'
 depend:
   - MineBridge

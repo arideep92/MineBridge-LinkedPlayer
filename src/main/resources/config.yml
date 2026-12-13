@@ -7,9 +7,12 @@ security:
 
 auth:
   # Supported modes:
-  #   PREMIUM       - Requires Paper/Spigot online-mode=true (recommended)
-  #   TRUSTED_PROXY - Requires security.require-online-mode=false behind Velocity/proxy forwarding
-  #   SPARK_LOGIN   - Fail-closed placeholder (Spark Login API is not bundled in this MVP)
+  #   PREMIUM       - Requires Paper/Spigot online-mode=true and security.require-online-mode=true (recommended)
+  #   TRUSTED_PROXY - Requires security.require-online-mode=false, Paper online-mode=false, AND
+  #                   Paper Velocity modern forwarding (proxies.velocity.enabled=true, online-mode=true,
+  #                   non-empty secret in paper-global.yml) + backend network isolation.
+  #                   Legacy BungeeCord forwarding is rejected.
+  #   SPARK_LOGIN   - Fail-closed placeholder (Spark Login API is not integrated; plugin refuses to start)
   mode: PREMIUM
 
 linking:

@@ -238,6 +238,8 @@ class DatabaseManagerStressTest {
             assertNotNull(manager.cleanupFailure());
         } finally {
             release.countDown();
+            writer.shutdown();
+            writer.awaitTermination(5, TimeUnit.SECONDS);
             writer.shutdownNow();
         }
     }
@@ -292,14 +294,35 @@ class DatabaseManagerStressTest {
                 throw new SQLException("injected close failure");
             }
         };
+        java.util.concurrent.atomic.AtomicReference<java.sql.Connection> openedConnection =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        DatabaseManager.ConnectionFactory trackingFactory = (path, busyTimeout) -> {
+            org.sqlite.SQLiteConfig cfg = new org.sqlite.SQLiteConfig();
+            cfg.setTransactionMode(org.sqlite.SQLiteConfig.TransactionMode.IMMEDIATE);
+            cfg.setJournalMode(org.sqlite.SQLiteConfig.JournalMode.WAL);
+            cfg.setSynchronous(org.sqlite.SQLiteConfig.SynchronousMode.NORMAL);
+            cfg.setBusyTimeout(busyTimeout);
+            cfg.enforceForeignKeys(true);
+            java.sql.Connection conn = java.sql.DriverManager.getConnection(
+                "jdbc:sqlite:" + path.toAbsolutePath(), cfg.toProperties());
+            openedConnection.set(conn);
+            return conn;
+        };
         DatabaseManager manager = new DatabaseManager(
-            tempDir.resolve("close-fail.db"), 5000, writer, failingCleanup, null,
+            tempDir.resolve("close-fail.db"), 5000, writer, failingCleanup, trackingFactory,
             TimeUnit.SECONDS.toNanos(5), TimeUnit.SECONDS.toNanos(2));
-        manager.initialize();
+        try {
+            manager.initialize();
 
-        manager.shutdown();
-        assertNotNull(manager.cleanupFailure());
-        assertInstanceOf(SQLException.class, manager.cleanupFailure());
+            manager.shutdown();
+            assertNotNull(manager.cleanupFailure());
+            assertInstanceOf(SQLException.class, manager.cleanupFailure());
+        } finally {
+            java.sql.Connection conn = openedConnection.get();
+            if (conn != null) {
+                conn.close();
+            }
+        }
     }
 
     @Test

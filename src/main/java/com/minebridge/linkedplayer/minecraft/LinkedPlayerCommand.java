@@ -14,6 +14,8 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -251,7 +253,8 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
                 case LINKED ->
                     "Your Minecraft account is currently linked to a Discord account"
                         + (status.linkedAt() != null
-                            ? " since <t:" + status.linkedAt().getEpochSecond() + ":F>."
+                            ? " since " + DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'")
+                                .withZone(ZoneOffset.UTC).format(status.linkedAt()) + "."
                             : ".");
                 case PENDING ->
                     "Your Minecraft account has a linking code waiting. In Discord, send it with "

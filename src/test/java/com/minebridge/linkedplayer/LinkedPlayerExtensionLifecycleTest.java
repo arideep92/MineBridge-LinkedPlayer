@@ -14,6 +14,7 @@ import org.mockito.ArgumentCaptor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -175,6 +176,47 @@ class LinkedPlayerExtensionLifecycleTest {
 
         verify(runtime).shutdownOnce();
         assertFalse(extension.isEnabled());
+    }
+
+    @Test
+    void runtimePersistsLinksAcrossCleanShutdownAndRestart() throws Exception {
+        Path dataDirectory = Files.createDirectory(tempDir.resolve("restart-data"));
+        org.bukkit.Server server = mock(org.bukkit.Server.class);
+        when(server.getOnlineMode()).thenReturn(true);
+        JavaPlugin plugin = mock(JavaPlugin.class);
+        when(plugin.getDataFolder()).thenReturn(dataDirectory.toFile());
+        when(plugin.getServer()).thenReturn(server);
+        when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getLogger("test"));
+
+        var config = new com.minebridge.linkedplayer.config.LinkedPlayerConfig(
+            true, 300, 300, "linked-player.db", 2500, "hmac.key");
+
+        java.util.UUID mcUuid = java.util.UUID.randomUUID();
+        String discordId = "100000000000000999";
+
+        LinkedPlayerRuntime first = new LinkedPlayerRuntime(plugin, config);
+        first.start();
+        var started = first.linkingService().startLinkingFromMinecraft(mcUuid, "Steve")
+            .get(5, java.util.concurrent.TimeUnit.SECONDS);
+        var entered = first.linkingService().enterCodeFromDiscord(started.rawCode(), discordId)
+            .get(5, java.util.concurrent.TimeUnit.SECONDS);
+        first.linkingService().confirmLinkingAttempt(entered.attemptId(), discordId)
+            .get(5, java.util.concurrent.TimeUnit.SECONDS);
+        first.shutdownOnce();
+        assertNoDatabaseWriterThread();
+
+        LinkedPlayerRuntime second = new LinkedPlayerRuntime(plugin, config);
+        try {
+            second.start();
+            var status = second.linkingService().statusByMinecraft(mcUuid)
+                .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(com.minebridge.linkedplayer.domain.LinkingService.LinkState.LINKED,
+                status.state());
+            assertEquals(discordId, status.discordUserId());
+        } finally {
+            second.shutdownOnce();
+            assertNoDatabaseWriterThread();
+        }
     }
 
     private static void assertNoDatabaseWriterThread() {

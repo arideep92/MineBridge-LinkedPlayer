@@ -54,5 +54,15 @@ class LinkedPlayerConfigTest {
         assertThrows(IllegalArgumentException.class,
             () -> new LinkedPlayerConfig(
                 true, 300, 300, "../linked-player.db", 5000, "hmac.key"));
+
+        // Auth mode / online-mode coherence
+        assertThrows(IllegalArgumentException.class, () -> new LinkedPlayerConfig(
+            true, LinkedPlayerConfig.AuthMode.TRUSTED_PROXY, 300, 300, "linkedplayer.redeem",
+            "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
+            5, 3, 5, false, "", "", true, 3, 90, false, "", false));
+        assertThrows(IllegalArgumentException.class, () -> new LinkedPlayerConfig(
+            false, LinkedPlayerConfig.AuthMode.PREMIUM, 300, 300, "linkedplayer.redeem",
+            "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
+            5, 3, 5, false, "", "", true, 3, 90, false, "", false));
     }
 }

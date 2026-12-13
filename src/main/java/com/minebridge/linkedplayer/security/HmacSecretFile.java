@@ -145,10 +145,14 @@ public final class HmacSecretFile {
                     AclEntryPermission.READ_DATA,
                     AclEntryPermission.WRITE_DATA,
                     AclEntryPermission.APPEND_DATA,
+                    AclEntryPermission.READ_NAMED_ATTRS,
+                    AclEntryPermission.WRITE_NAMED_ATTRS,
                     AclEntryPermission.READ_ATTRIBUTES,
                     AclEntryPermission.WRITE_ATTRIBUTES,
+                    AclEntryPermission.DELETE,
                     AclEntryPermission.READ_ACL,
-                    AclEntryPermission.WRITE_ACL))
+                    AclEntryPermission.WRITE_ACL,
+                    AclEntryPermission.SYNCHRONIZE))
                 .setFlags(EnumSet.noneOf(AclEntryFlag.class))
                 .build();
             aclView.setAcl(List.of(ownerEntry));

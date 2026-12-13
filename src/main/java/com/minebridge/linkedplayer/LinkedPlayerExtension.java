@@ -20,7 +20,7 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
         ExtensionDescriptor descriptor = ExtensionDescriptor.builder()
             .id("linkedplayer")
             .name("MineBridge LinkedPlayer")
-            .version("1.0.0-SNAPSHOT")
+            .version("1.0.0")
             .minimumApiVersion(new ApiVersion(1, 0, 0))
             .description("Secure Minecraft-Discord account linking")
             .build();

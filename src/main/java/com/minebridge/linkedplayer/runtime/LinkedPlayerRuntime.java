@@ -83,7 +83,7 @@ public final class LinkedPlayerRuntime {
             digestService = new HmacDigestService(secretFile.secret());
 
             Path databasePath = plugin.getDataFolder().toPath().resolve(config.databaseFile());
-            database = new DatabaseManager(databasePath);
+            database = new DatabaseManager(databasePath, config.busyTimeoutMillis());
             repository = new LinkAttemptRepository(database);
             database.initialize();
 
@@ -156,6 +156,7 @@ public final class LinkedPlayerRuntime {
             discordCommandRegistrar = new DiscordLinkCommandRegistrar(
                 linkingService,
                 roleSyncService,
+                config.banSyncEnabled(),
                 auditLogRepository,
                 auditLogger,
                 plugin.getLogger(),
@@ -240,12 +241,19 @@ public final class LinkedPlayerRuntime {
 
         DatabaseManager db = database;
         if (db != null) {
-            db.shutdownAsync().whenComplete((ignored, cleanupFailure) -> {
-                if (cleanupFailure != null) {
-                    plugin.getLogger().log(Level.SEVERE,
-                        "Database shutdown was incomplete", cleanupFailure);
-                }
-            });
+            try {
+                db.shutdownAsync().get(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                plugin.getLogger().log(Level.WARNING,
+                    "Interrupted while waiting for database shutdown", interrupted);
+            } catch (java.util.concurrent.TimeoutException timeout) {
+                plugin.getLogger().log(Level.WARNING,
+                    "Database shutdown did not complete within 5 seconds");
+            } catch (java.util.concurrent.ExecutionException cleanupFailure) {
+                plugin.getLogger().log(Level.SEVERE,
+                    "Database shutdown was incomplete", cleanupFailure.getCause());
+            }
         }
     }
 

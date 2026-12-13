@@ -30,8 +30,12 @@ public final class PremiumAuthProvider implements PlayerAuthProvider {
                 "Account linking is disabled because the server is not in online-mode.");
         }
         UUID uuid = player.getUniqueId();
-        if (uuid == null || (uuid.getMostSignificantBits() == 0L && uuid.getLeastSignificantBits() == 0L)) {
+        if (PlayerAuthProvider.isZeroUuid(uuid)) {
             return AuthResult.rejected("Unable to verify your Minecraft account UUID.");
+        }
+        if (PlayerAuthProvider.isOfflinePlayerUuid(uuid, player.getName())) {
+            return AuthResult.rejected(
+                "Offline-mode UUIDs cannot be linked. Ensure online-mode=true is active.");
         }
         return AuthResult.authenticated(uuid);
     }

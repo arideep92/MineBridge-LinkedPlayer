@@ -47,7 +47,11 @@ public final class DatabaseManager implements Closeable {
     private final long forcedShutdownNanos;
 
     public DatabaseManager(Path databasePath) {
-        this(databasePath, 5000, Executors.newSingleThreadExecutor(runnable ->
+        this(databasePath, 5000);
+    }
+
+    public DatabaseManager(Path databasePath, int busyTimeoutMillis) {
+        this(databasePath, busyTimeoutMillis, Executors.newSingleThreadExecutor(runnable ->
             Thread.ofPlatform().name("minebridge-linkedplayer-db").daemon(true).unstarted(runnable)),
             null, null, TimeUnit.SECONDS.toNanos(5), TimeUnit.SECONDS.toNanos(2));
     }

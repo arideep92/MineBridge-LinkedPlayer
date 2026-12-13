@@ -3,6 +3,7 @@ package com.minebridge.linkedplayer.auth;
 import org.bukkit.Server;
 import org.bukkit.entity.Player;
 
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 /**
@@ -35,5 +36,19 @@ public interface PlayerAuthProvider {
         public static AuthResult rejected(String reason) {
             return new AuthResult(false, null, reason);
         }
+    }
+
+    static boolean isZeroUuid(UUID uuid) {
+        return uuid == null
+            || (uuid.getMostSignificantBits() == 0L && uuid.getLeastSignificantBits() == 0L);
+    }
+
+    static boolean isOfflinePlayerUuid(UUID uuid, String playerName) {
+        if (uuid == null || playerName == null || playerName.isBlank()) {
+            return false;
+        }
+        UUID offlineUuid = UUID.nameUUIDFromBytes(
+            ("OfflinePlayer:" + playerName).getBytes(StandardCharsets.UTF_8));
+        return uuid.equals(offlineUuid);
     }
 }

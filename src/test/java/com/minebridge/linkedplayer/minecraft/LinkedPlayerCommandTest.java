@@ -355,6 +355,44 @@ class LinkedPlayerCommandTest {
             "Unable to process your linking request right now. Please try again later.");
     }
 
+    @Test
+    void statusWhenLinkedFormatsHumanReadableUtcTimestampWithoutDiscordMarkdown() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-status-fmt.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(true);
+            JavaPlugin plugin = mockPlugin(server);
+            CountDownLatch delivered = new CountDownLatch(1);
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, defaultConfig(), service, new PremiumAuthProvider(), () -> true,
+                task -> {
+                    task.run();
+                    delivered.countDown();
+                });
+
+            UUID mcUuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, mcUuid, "Steve", true);
+            when(server.getPlayer(mcUuid)).thenReturn(player);
+
+            var started = service.startLinkingFromMinecraft(mcUuid, "Steve").get(5, TimeUnit.SECONDS);
+            var entered = service.enterCodeFromDiscord(started.rawCode(), "100000000000000888")
+                .get(5, TimeUnit.SECONDS);
+            service.confirmLinkingAttempt(entered.attemptId(), "100000000000000888")
+                .get(5, TimeUnit.SECONDS);
+
+            cmd.onCommand(player, mock(Command.class), "linkedplayer", new String[] { "status" });
+            assertTrue(delivered.await(5, TimeUnit.SECONDS));
+            org.mockito.ArgumentCaptor<String> msgCaptor =
+                org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(player).sendMessage(msgCaptor.capture());
+            String msg = msgCaptor.getValue();
+            assertTrue(msg.contains("currently linked to a Discord account since "));
+            assertTrue(msg.contains("UTC."));
+            assertFalse(msg.contains("<t:"));
+        }
+    }
+
     private LinkingService newService(DatabaseManager db) throws Exception {
         HmacDigestService hmac = new HmacDigestService(
             HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-" + UUID.randomUUID() + ".key")).secret());

@@ -133,6 +133,10 @@ public record LinkedPlayerConfig(
             throw new IllegalArgumentException(
                 "auth.mode=TRUSTED_PROXY requires security.require-online-mode=false");
         }
+        if (!requireOnlineMode && authMode == AuthMode.PREMIUM) {
+            throw new IllegalArgumentException(
+                "auth.mode=PREMIUM requires security.require-online-mode=true");
+        }
     }
 
     public static LinkedPlayerConfig load(JavaPlugin plugin) {
@@ -181,9 +185,11 @@ public record LinkedPlayerConfig(
 
         if (!config.requireOnlineMode()) {
             plugin.getLogger().warning(
-                "Offline-mode UUID linking is enabled. UUIDs are not independently "
-                    + "authenticated. Use only with authenticated proxy forwarding, "
-                    + "matching proxy/backend configuration, and a network-isolated backend.");
+                "security.require-online-mode is false (auth.mode=" + config.authMode() + "). "
+                    + "TRUSTED_PROXY requires Paper Velocity modern forwarding "
+                    + "(proxies.velocity.enabled=true, online-mode=true, and secret set in "
+                    + "paper-global.yml) PLUS backend network isolation (firewall/private network). "
+                    + "The plugin cannot independently verify backend network isolation.");
         }
         return config;
     }
