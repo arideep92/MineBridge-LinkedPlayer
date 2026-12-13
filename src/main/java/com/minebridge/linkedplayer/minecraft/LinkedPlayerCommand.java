@@ -313,7 +313,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             case REMOVED -> " Linked Discord role removed.";
             case GRANTED, SKIPPED_DISABLED -> "";
             case UNAVAILABLE -> " Discord role removal is currently unavailable "
-                + "(MineBridge Core role API missing); an administrator can review /link logs.";
+                + "(Core disconnected or capability missing); an administrator can review /link logs.";
             case FAILED -> " Discord role removal failed; an administrator can review /link logs.";
         };
     }

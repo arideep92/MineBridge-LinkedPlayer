@@ -21,12 +21,15 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
             .id("linkedplayer")
             .name("MineBridge LinkedPlayer")
             .version("1.0.0")
-            .minimumApiVersion(new ApiVersion(1, 0, 0))
+            .minimumApiVersion(new ApiVersion(1, 1, 0))
             .description("Secure Minecraft-Discord account linking")
             .build();
 
-        bootstrap.register(descriptor, this, MineBridgeCapability.SLASH_COMMANDS,
-            MineBridgeCapability.INTERACTIVE_COMPONENTS);
+        bootstrap.register(descriptor, this,
+            MineBridgeCapability.SLASH_COMMANDS,
+            MineBridgeCapability.INTERACTIVE_COMPONENTS,
+            MineBridgeCapability.ROLE_MANAGEMENT,
+            MineBridgeCapability.GUILD_MODERATION);
     }
 
     public synchronized void attachRuntime(LinkedPlayerRuntime runtime) {

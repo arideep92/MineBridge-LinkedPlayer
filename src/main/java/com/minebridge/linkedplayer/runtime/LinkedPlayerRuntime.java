@@ -3,6 +3,10 @@ package com.minebridge.linkedplayer.runtime;
 import com.minebridge.api.IntegrationMode;
 import com.minebridge.api.command.SlashCommandRegistrar;
 import com.minebridge.api.component.ComponentRegistrar;
+import com.minebridge.api.discord.DiscordGuildBanEvent;
+import com.minebridge.api.discord.DiscordGuildEventRegistrar;
+import com.minebridge.api.discord.DiscordGuildUnbanEvent;
+import com.minebridge.api.discord.DiscordRoleService;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.auth.PremiumAuthProvider;
@@ -10,7 +14,11 @@ import com.minebridge.linkedplayer.auth.SparkLoginUnsupportedAuthProvider;
 import com.minebridge.linkedplayer.auth.TrustedProxyAuthProvider;
 import com.minebridge.linkedplayer.config.LinkedPlayerConfig;
 import com.minebridge.linkedplayer.discord.BanSyncService;
+import com.minebridge.linkedplayer.discord.CoreDiscordRoleGateway;
 import com.minebridge.linkedplayer.discord.DiscordLinkCommandRegistrar;
+import com.minebridge.linkedplayer.discord.DiscordRoleGateway;
+import com.minebridge.linkedplayer.discord.GuildBanEvent;
+import com.minebridge.linkedplayer.discord.GuildUnbanEvent;
 import com.minebridge.linkedplayer.discord.RoleSyncService;
 import com.minebridge.linkedplayer.discord.UnavailableDiscordRoleGateway;
 import com.minebridge.linkedplayer.domain.AuditLogger;
@@ -32,9 +40,12 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 
 public final class LinkedPlayerRuntime {
@@ -53,7 +64,13 @@ public final class LinkedPlayerRuntime {
     private volatile DiscordLinkCommandRegistrar discordCommandRegistrar;
     private volatile SlashCommandRegistrar activeSlashRegistrar;
     private volatile ComponentRegistrar activeComponentRegistrar;
+    private volatile DiscordGuildEventRegistrar activeGuildEventRegistrar;
     private final AtomicBoolean componentsRegistered = new AtomicBoolean();
+    private final AtomicBoolean guildEventsRegistered = new AtomicBoolean();
+    private final AtomicReference<DiscordRoleGateway> activeRoleGateway =
+        new AtomicReference<>(new UnavailableDiscordRoleGateway());
+    private volatile Consumer<DiscordGuildBanEvent> registeredBanListener;
+    private volatile Consumer<DiscordGuildUnbanEvent> registeredUnbanListener;
     private volatile AuditLogRepository auditLogRepository;
     private volatile AuditLogger auditLogger;
     private volatile RoleSyncService roleSyncService;
@@ -99,7 +116,19 @@ public final class LinkedPlayerRuntime {
                 config.removeRoleOnUnlink(),
                 config.roleSyncMaxRetries(),
                 1_000L,
-                new UnavailableDiscordRoleGateway(),
+                new DiscordRoleGateway() {
+                    @Override
+                    public CompletableFuture<Result> grantRole(
+                        long guildId, long roleId, String discordUserId) {
+                        return activeRoleGateway.get().grantRole(guildId, roleId, discordUserId);
+                    }
+
+                    @Override
+                    public CompletableFuture<Result> removeRole(
+                        long guildId, long roleId, String discordUserId) {
+                        return activeRoleGateway.get().removeRole(guildId, roleId, discordUserId);
+                    }
+                },
                 auditLogger,
                 clock,
                 roleScheduler);
@@ -131,18 +160,6 @@ public final class LinkedPlayerRuntime {
                     runnable -> plugin.getServer().getScheduler().runTask(plugin, runnable)),
                 auditLogger,
                 clock);
-            if (config.roleSyncEnabled()) {
-                plugin.getLogger().warning(
-                    "roles.enabled is true, but MineBridge Core exposes no Discord "
-                        + "role-management API to extensions yet. Role operations will "
-                        + "report UNAVAILABLE (never silently succeed) until Core adds one.");
-            }
-            if (config.banSyncEnabled()) {
-                plugin.getLogger().warning(
-                    "ban-sync.enabled is true, but MineBridge Core exposes no guild-ban "
-                        + "event API to extensions yet. No Discord bans will be received "
-                        + "or synchronized until Core adds one.");
-            }
             if (config.auditRetentionDays() > 0) {
                 java.time.Instant cutoff = clock.instant()
                     .minus(Duration.ofDays(config.auditRetentionDays()));
@@ -157,6 +174,7 @@ public final class LinkedPlayerRuntime {
                 linkingService,
                 roleSyncService,
                 config.banSyncEnabled(),
+                guildEventsRegistered::get,
                 auditLogRepository,
                 auditLogger,
                 plugin.getLogger(),
@@ -230,6 +248,24 @@ public final class LinkedPlayerRuntime {
             }
         }
         activeComponentRegistrar = null;
+        activeRoleGateway.set(new UnavailableDiscordRoleGateway());
+        DiscordGuildEventRegistrar guildRegistrar = activeGuildEventRegistrar;
+        if (guildRegistrar != null && guildEventsRegistered.compareAndSet(true, false)) {
+            try {
+                if (registeredBanListener != null) {
+                    guildRegistrar.unregisterBanListener(registeredBanListener);
+                }
+                if (registeredUnbanListener != null) {
+                    guildRegistrar.unregisterUnbanListener(registeredUnbanListener);
+                }
+            } catch (Throwable cleanupFailure) {
+                plugin.getLogger().log(Level.WARNING,
+                    "Failed to unregister Discord guild event listeners", cleanupFailure);
+            }
+        }
+        activeGuildEventRegistrar = null;
+        registeredBanListener = null;
+        registeredUnbanListener = null;
         RoleSyncService roleService = roleSyncService;
         if (roleService != null) {
             roleService.shutdown();
@@ -274,6 +310,62 @@ public final class LinkedPlayerRuntime {
             discordCommandRegistrar.register(registrar);
         }
         registerComponents(context);
+        bindCoreDiscordServices(context);
+    }
+
+    private void bindCoreDiscordServices(MineBridgeExtensionContext context) {
+        try {
+            DiscordRoleService coreRoles = context.getRoleService();
+            activeRoleGateway.set(coreRoles != null
+                ? new CoreDiscordRoleGateway(coreRoles)
+                : new UnavailableDiscordRoleGateway());
+        } catch (UnsupportedOperationException | IllegalStateException unavailable) {
+            activeRoleGateway.set(new UnavailableDiscordRoleGateway());
+            if (config.roleSyncEnabled()) {
+                plugin.getLogger().warning(
+                    "Discord role management unavailable from MineBridge Core: "
+                        + unavailable.getMessage());
+            }
+        }
+
+        if (config.banSyncEnabled() && !guildEventsRegistered.get()) {
+            try {
+                DiscordGuildEventRegistrar guildEvents = context.getGuildEvents();
+                if (guildEvents == null) {
+                    plugin.getLogger().warning(
+                        "ban-sync.enabled is true, but MineBridge Core returned no guild event registrar.");
+                    return;
+                }
+                Consumer<DiscordGuildBanEvent> banListener = event ->
+                    banSyncService.handleGuildBan(new GuildBanEvent(
+                        event.guildId(), Long.toString(event.userId()), null))
+                        .whenComplete((res, err) -> {
+                            if (err != null) {
+                                plugin.getLogger().log(Level.WARNING,
+                                    "Ban sync handling failed", err);
+                            }
+                        });
+                Consumer<DiscordGuildUnbanEvent> unbanListener = event ->
+                    banSyncService.handleGuildUnban(new GuildUnbanEvent(
+                        event.guildId(), Long.toString(event.userId())))
+                        .whenComplete((res, err) -> {
+                            if (err != null) {
+                                plugin.getLogger().log(Level.WARNING,
+                                    "Unban sync handling failed", err);
+                            }
+                        });
+                guildEvents.registerBanListener(banListener);
+                guildEvents.registerUnbanListener(unbanListener);
+                registeredBanListener = banListener;
+                registeredUnbanListener = unbanListener;
+                activeGuildEventRegistrar = guildEvents;
+                guildEventsRegistered.set(true);
+            } catch (UnsupportedOperationException | IllegalStateException unavailable) {
+                plugin.getLogger().warning(
+                    "Discord guild ban events unavailable from MineBridge Core: "
+                        + unavailable.getMessage());
+            }
+        }
     }
 
     private void registerComponents(MineBridgeExtensionContext context) {
@@ -318,6 +410,7 @@ public final class LinkedPlayerRuntime {
             discordCommandRegistrar.register(registrar);
         }
         registerComponents(context);
+        bindCoreDiscordServices(context);
     }
 
     private static long parseSnowflakeOrZero(String value) {

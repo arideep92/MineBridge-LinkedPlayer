@@ -45,10 +45,10 @@ rate-limit:
 # Discord role synchronization (optional).
 # Grants linked-role-id to a Discord user after a successful link and
 # removes it on unlink (if remove-on-unlink is true).
-# NOTE: MineBridge Core currently exposes no role-management API to
-# extensions, so with the current Core the production gateway reports
-# UNAVAILABLE and no role is ever silently granted or removed. Status
-# surfaces and the audit log show this explicitly.
+# Requires MineBridge-Core >= 1.6.0 (MineBridge-API >= 1.1.0) in BOT or
+# HYBRID mode with MANAGE_ROLES permission and role hierarchy above the
+# target role. If Core is disconnected or lacks the capability, operations
+# report UNAVAILABLE (never silently succeeding).
 roles:
   enabled: false
   guild-id: ""
@@ -67,8 +67,8 @@ audit:
 # auto-removed, and only when auto-unban is true.
 # WARNING (auto-unban): unbanning on Discord unban assumes the Discord
 # decision is authoritative; a mistaken Discord unban also unbans Minecraft.
-# NOTE: MineBridge Core currently exposes no guild-ban event API to
-# extensions, so the production gateway reports UNAVAILABLE.
+# Requires MineBridge-Core >= 1.6.0 (MineBridge-API >= 1.1.0) in BOT or
+# HYBRID mode with Guild Moderation events enabled.
 ban-sync:
   enabled: false
   guild-id: ""

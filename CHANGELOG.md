@@ -11,7 +11,7 @@ All notable changes to MineBridge-LinkedPlayer are documented in this file.
 - SQLite schema v3 with transactional v1/v2 -> v3 migration, WAL mode, non-destructive index repair, persistent `audit_log`, and `synced_bans` ownership tracking.
 - Minecraft commands: `/linkedplayer <link|status|unlink|help|redeem>` with permission checks and human-readable UTC timestamps.
 - Discord slash commands: `/link <help|status|code|confirm|unlink|logs>` with ephemeral replies, Confirm/Cancel buttons, and fail-closed admin permission checks (`ADMINISTRATOR` or `MANAGE_GUILD`) on `/link logs`.
-- Extension-side `RoleSyncService` and `BanSyncService` with explicit `UNAVAILABLE` production reporting (no silent fake success) until MineBridge Core exposes role and ban-event APIs.
+- Integrated with `MineBridge-API` `1.1.0` / `MineBridge-Core` `1.6.0` for real `DiscordRoleService` (`CoreDiscordRoleGateway`) and `DiscordGuildEventRegistrar` (`BanSyncService`) support, with safe `UNAVAILABLE` fallback when Core is disconnected or lacks the capability.
 
 ### Security & Hardening
 - Hardened `TrustedProxyAuthProvider` to fail closed unless Paper `online-mode=false`, `proxies.velocity.enabled=true`, `proxies.velocity.online-mode=true`, and a non-empty `proxies.velocity.secret` are configured in `paper-global.yml`.

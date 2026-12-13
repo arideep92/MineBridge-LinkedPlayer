@@ -68,6 +68,7 @@ public final class DiscordLinkCommandRegistrar {
     private final LinkingService linkingService;
     private final RoleSyncService roleSyncService;
     private final boolean banSyncEnabled;
+    private final BooleanSupplier banSyncActiveCheck;
     private final AuditLogRepository auditLogRepository;
     private final AuditLogger auditLogger;
     private final Logger logger;
@@ -80,7 +81,7 @@ public final class DiscordLinkCommandRegistrar {
         AuditLogger auditLogger,
         Logger logger,
         BooleanSupplier activeCheck) {
-        this(linkingService, roleSyncService, false, auditLogRepository, auditLogger,
+        this(linkingService, roleSyncService, false, () -> false, auditLogRepository, auditLogger,
             logger, activeCheck);
     }
 
@@ -92,9 +93,23 @@ public final class DiscordLinkCommandRegistrar {
         AuditLogger auditLogger,
         Logger logger,
         BooleanSupplier activeCheck) {
+        this(linkingService, roleSyncService, banSyncEnabled, () -> false, auditLogRepository,
+            auditLogger, logger, activeCheck);
+    }
+
+    public DiscordLinkCommandRegistrar(
+        LinkingService linkingService,
+        RoleSyncService roleSyncService,
+        boolean banSyncEnabled,
+        BooleanSupplier banSyncActiveCheck,
+        AuditLogRepository auditLogRepository,
+        AuditLogger auditLogger,
+        Logger logger,
+        BooleanSupplier activeCheck) {
         this.linkingService = Objects.requireNonNull(linkingService, "linkingService");
         this.roleSyncService = Objects.requireNonNull(roleSyncService, "roleSyncService");
         this.banSyncEnabled = banSyncEnabled;
+        this.banSyncActiveCheck = Objects.requireNonNull(banSyncActiveCheck, "banSyncActiveCheck");
         this.auditLogRepository = auditLogRepository; // nullable: compat constructor
         this.auditLogger = Objects.requireNonNull(auditLogger, "auditLogger");
         this.logger = Objects.requireNonNull(logger, "logger");
@@ -502,7 +517,7 @@ public final class DiscordLinkCommandRegistrar {
             case REMOVED -> "\nDiscord role: removed.";
             case SKIPPED_DISABLED -> "";
             case UNAVAILABLE -> "\nDiscord role sync: unavailable right now "
-                + "(MineBridge Core role API missing) — your link is still active.";
+                + "(Core disconnected or capability missing) — your link is still active.";
             case FAILED -> "\nDiscord role sync failed — your link is still active; "
                 + "an administrator can review `/link logs`.";
         };
@@ -520,14 +535,19 @@ public final class DiscordLinkCommandRegistrar {
                     case AuditEvent.SUCCESS -> entry.detail() != null
                         && entry.detail().startsWith("remove:")
                         ? "Role sync: Removed" : "Role sync: Granted";
-                    case AuditEvent.UNAVAILABLE -> "Role sync: Unavailable (Core API missing)";
+                    case AuditEvent.UNAVAILABLE -> "Role sync: Unavailable (Core disconnected or capability missing)";
                     case AuditEvent.FAILED -> "Role sync: Failed (see /link logs)";
                     default -> "Role sync: " + entry.result();
                 }).orElse("Role sync: Pending"));
         }
-        return roleFuture.thenApply(roleLine -> banSyncEnabled
-            ? roleLine + "\nBan sync: Unavailable (Core ban-event API missing)"
-            : roleLine);
+        return roleFuture.thenApply(roleLine -> {
+            if (!banSyncEnabled) {
+                return roleLine;
+            }
+            return banSyncActiveCheck.getAsBoolean()
+                ? roleLine + "\nBan sync: Active"
+                : roleLine + "\nBan sync: Unavailable (Core guild-moderation events missing)";
+        });
     }
 
     private CompletionStage<Void> handleEphemeral(

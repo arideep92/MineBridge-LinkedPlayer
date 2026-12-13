@@ -6,7 +6,7 @@ Secure Minecraft ↔ Discord account linking as an independent extension for **M
 
 - **Minecraft / Server**: Paper **1.21+** (tested against Paper `1.21.4-R0.1-SNAPSHOT` API)
 - **Java**: **Java 21** or newer
-- **MineBridge-Core**: **1.0.0+** (`minebridge-api >= 1.0.0`) running in **`BOT`** or **`HYBRID`** integration mode (`WEBHOOK` mode is rejected because slash commands require a Discord bot gateway)
+- **MineBridge-Core**: **1.6.0+** (`minebridge-api >= 1.1.0`) running in **`BOT`** or **`HYBRID`** integration mode (`WEBHOOK` mode is rejected because slash commands require a Discord bot gateway)
 
 ## Installation
 
@@ -89,12 +89,13 @@ Configure `auth.mode` and `security.require-online-mode` in `plugins/MineBridge-
 - **v1/v2 → v3 migration**: Runs inside a single transaction, preserves all `permanent_links` and existing attempts, recreates any missing indexes non-destructively, and rolls back cleanly on error.
 - **Shutdown**: Stops accepting new operations, awaits WAL checkpoint (`TRUNCATE`) and connection close (bounded to 5 seconds).
 
-## Role & Ban Synchronization — Honest Production Status
+## Role & Ban Synchronization — Core Integration Status
 
-MineBridge Core's public API (`minebridge-api:1.0.0`) currently exposes **no** Discord role-management API and **no** guild-ban event API to extensions. This extension never creates a second JDA client and never fakes success:
+`MineBridge-LinkedPlayer` `1.0.0` integrates with `MineBridge-Core` `1.6.0+` (`minebridge-api` `1.1.0+`) via `CoreDiscordRoleGateway` and `DiscordGuildEventRegistrar`, without creating a second JDA client:
 
-- **Role sync**: `RoleSyncService` uses `UnavailableDiscordRoleGateway` in production, returning an explicit `UNAVAILABLE` outcome (logged to `audit_log` and shown in `/link status`). Account linking still succeeds normally.
-- **Ban sync**: `BanSyncService` and `SyncedBanRepository` enforce guild filtering, linked-UUID-only bans, and extension-owned auto-unban tracking, but **no Discord ban events are delivered by Core in production**. Enabling `ban-sync.enabled` logs a startup warning and `/link status` displays `Ban sync: Unavailable (Core ban-event API missing)`.
+- **Role sync**: When `roles.enabled: true`, `RoleSyncService` invokes Core's `DiscordRoleService` (`MANAGE_ROLES` + role hierarchy validated by Core) with bounded retries and persistent audit logging. If Core is disconnected or lacks the capability, it reports `UNAVAILABLE` (never silently succeeding).
+- **Ban sync**: When `ban-sync.enabled: true`, `LinkedPlayerRuntime` subscribes to Core's `DiscordGuildEventRegistrar` for `DiscordGuildBanEvent` / `DiscordGuildUnbanEvent`, enforcing guild filtering, linked-UUID-only bans, and extension-owned auto-unban tracking in `synced_bans`.
+- **Verification note**: Automated tests verify Core/API/LinkedPlayer integration using JDA/Core test doubles; real Discord role assignment and guild-ban delivery require live verification on your Petro panel server.
 
 ## Troubleshooting
 
@@ -105,7 +106,7 @@ MineBridge Core's public API (`minebridge-api:1.0.0`) currently exposes **no** D
 
 ## Known Limitations
 
-- Role assignment and Discord-to-Minecraft ban sync are `UNAVAILABLE` in production until MineBridge Core adds those APIs.
+- Role assignment and Discord-to-Minecraft ban sync require `MineBridge-Core >= 1.6.0` (`minebridge-api >= 1.1.0`) and live Discord verification on a real server.
 - No plain-text DM code intake (use `/link code <code>`).
 - Discord replies use formatted text + buttons rather than embeds (no embed API in Core).
 - SparkLogin and Floodgate/Bedrock auth modes are not supported.
