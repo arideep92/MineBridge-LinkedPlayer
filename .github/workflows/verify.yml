@@ -1,0 +1,38 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: linkedplayer
+      - uses: actions/checkout@v4
+        with:
+          repository: arideep92/MineBridge-API
+          ref: fbc1d016d5a2061d039b4cb9a06dc407d4908274
+          path: api
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Publish MineBridge-API to isolated Maven repo
+        working-directory: api
+        run: ./gradlew --no-daemon -Dmaven.repo.local="${{ runner.temp }}/m2" check publishToMavenLocal
+      - name: Build and verify MineBridge-LinkedPlayer
+        working-directory: linkedplayer
+        run: ./gradlew --no-daemon -Dmaven.repo.local="${{ runner.temp }}/m2" clean check build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MineBridge-LinkedPlayer
+          path: linkedplayer/build/libs/MineBridge-LinkedPlayer-*-all.jar
+          if-no-files-found: error

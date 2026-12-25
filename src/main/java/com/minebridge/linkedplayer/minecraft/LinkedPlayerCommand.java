@@ -366,7 +366,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
                         return;
                     }
                     Player online = plugin.getServer().getPlayer(playerUuid);
-                    if (online == null || !online.isOnline()) {
+                    if (online == null || !online.isOnline() || !authProvider.isAuthenticated(online)) {
                         if (failure == null && result != null) {
                             undeliveredResult.accept(result);
                         }

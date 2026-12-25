@@ -4,6 +4,8 @@ version: 1.0.0
 api-version: '1.21'
 depend:
   - MineBridge
+softdepend:
+  - AuthMe
 commands:
   linkedplayer:
     description: Link or manage your Discord account (start with /linkedplayer link)

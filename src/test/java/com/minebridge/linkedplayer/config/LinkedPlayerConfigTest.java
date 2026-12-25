@@ -64,5 +64,21 @@ class LinkedPlayerConfigTest {
             false, LinkedPlayerConfig.AuthMode.PREMIUM, 300, 300, "linkedplayer.redeem",
             "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
             5, 3, 5, false, "", "", true, 3, 90, false, "", false));
+        assertThrows(IllegalArgumentException.class, () -> new LinkedPlayerConfig(
+            true, LinkedPlayerConfig.AuthMode.AUTHME, 300, 300, "linkedplayer.redeem",
+            "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
+            5, 3, 5, false, "", "", true, 3, 90, false, "", false));
+
+        LinkedPlayerConfig authMeCfg = new LinkedPlayerConfig(
+            false, LinkedPlayerConfig.AuthMode.AUTHME, 300, 300, "linkedplayer.redeem",
+            "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
+            5, 3, 5, false, "", "", true, 3, 90, false, "", false);
+        assertEquals(LinkedPlayerConfig.AuthMode.AUTHME, authMeCfg.authMode());
+
+        LinkedPlayerConfig autoCfg = new LinkedPlayerConfig(
+            false, LinkedPlayerConfig.AuthMode.AUTO, 300, 300, "linkedplayer.redeem",
+            "linkedplayer.status", "linkedplayer.unlink", 5, 5, "linked-player.db", 5000, "hmac.key",
+            5, 3, 5, false, "", "", true, 3, 90, false, "", false);
+        assertEquals(LinkedPlayerConfig.AuthMode.AUTO, autoCfg.authMode());
     }
 }

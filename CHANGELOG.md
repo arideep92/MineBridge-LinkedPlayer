@@ -14,6 +14,7 @@ All notable changes to MineBridge-LinkedPlayer are documented in this file.
 - Integrated with `MineBridge-API` `1.1.0` / `MineBridge-Core` `1.6.0` for real `DiscordRoleService` (`CoreDiscordRoleGateway`) and `DiscordGuildEventRegistrar` (`BanSyncService`) support, with safe `UNAVAILABLE` fallback when Core is disconnected or lacks the capability.
 
 ### Security & Hardening
+- Added `AUTHME` (`AuthMeAuthProvider` with optional AuthMeReloaded `softdepend`, `AuthMeApi#isAuthenticated` verification, and `LogoutEvent`/`PlayerQuitEvent` session cancellation) and `AUTO` (`AutoAuthProvider` fail-closed auto-detection) identity modes for cracked/offline-mode servers.
 - Hardened `TrustedProxyAuthProvider` to fail closed unless Paper `online-mode=false`, `proxies.velocity.enabled=true`, `proxies.velocity.online-mode=true`, and a non-empty `proxies.velocity.secret` are configured in `paper-global.yml`.
 - Added offline-mode (`OfflinePlayer:<name>`) UUID rejection in both `PremiumAuthProvider` and `TrustedProxyAuthProvider`.
 - Enforced configuration coherence between `security.require-online-mode` and `auth.mode` (`PREMIUM` requires `true`, `TRUSTED_PROXY` requires `false`).

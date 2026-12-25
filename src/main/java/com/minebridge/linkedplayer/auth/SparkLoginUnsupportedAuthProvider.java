@@ -22,4 +22,9 @@ public final class SparkLoginUnsupportedAuthProvider implements PlayerAuthProvid
     public AuthResult verify(Player player) {
         return AuthResult.rejected(ERROR_MESSAGE);
     }
+
+    @Override
+    public String getProviderName() {
+        return "SPARK_LOGIN (Unsupported)";
+    }
 }

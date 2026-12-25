@@ -28,6 +28,26 @@ public interface PlayerAuthProvider {
      */
     AuthResult verify(Player player);
 
+    /**
+     * Returns whether the player currently has a verified, authenticated identity.
+     *
+     * @param player the online Bukkit player
+     * @return {@code true} only when authenticated by this provider
+     */
+    default boolean isAuthenticated(Player player) {
+        AuthResult result = verify(player);
+        return result != null && result.authenticated();
+    }
+
+    /**
+     * Human-readable provider identifier for startup logs and diagnostics.
+     *
+     * @return provider name
+     */
+    default String getProviderName() {
+        return getClass().getSimpleName();
+    }
+
     record AuthResult(boolean authenticated, UUID identityUuid, String failureReason) {
         public static AuthResult authenticated(UUID uuid) {
             return new AuthResult(true, uuid, null);

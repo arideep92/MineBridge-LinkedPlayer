@@ -7,13 +7,17 @@ security:
 
 auth:
   # Supported modes:
+  #   AUTO          - Automatically selects PREMIUM (online-mode=true), TRUSTED_PROXY (Velocity
+  #                   modern forwarding when require-online-mode=false), or AUTHME (AuthMeReloaded
+  #                   when require-online-mode=false). Fails closed if none is available.
   #   PREMIUM       - Requires Paper/Spigot online-mode=true and security.require-online-mode=true (recommended)
   #   TRUSTED_PROXY - Requires security.require-online-mode=false, Paper online-mode=false, AND
   #                   Paper Velocity modern forwarding (proxies.velocity.enabled=true, online-mode=true,
   #                   non-empty secret in paper-global.yml) + backend network isolation.
   #                   Legacy BungeeCord forwarding is rejected.
-  #   SPARK_LOGIN   - Fail-closed placeholder (Spark Login API is not integrated; plugin refuses to start)
-  mode: PREMIUM
+  #   AUTHME        - For cracked/offline-mode servers with AuthMeReloaded installed and
+  #                   security.require-online-mode=false. Only AuthMe-authenticated players can link.
+  mode: AUTO
 
 linking:
   # Six-digit code lifetime. Five minutes is the recommended default:

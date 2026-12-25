@@ -58,6 +58,15 @@ public final class TrustedProxyAuthProvider implements PlayerAuthProvider {
         return AuthResult.authenticated(uuid);
     }
 
+    @Override
+    public String getProviderName() {
+        return "TRUSTED_PROXY (Velocity Modern Forwarding)";
+    }
+
+    public static boolean isTrustedVelocityForwarding(Server server) {
+        return server != null && checkForwardingTrust(server) == null;
+    }
+
     // Paper 1.21.4 API exposes paper-global.yml via Server.spigot().getPaperConfig().
     @SuppressWarnings("removal")
     private static String checkForwardingTrust(Server server) {

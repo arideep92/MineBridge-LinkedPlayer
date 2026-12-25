@@ -35,8 +35,10 @@ public record LinkedPlayerConfig(
     boolean banSyncAutoUnban
 ) {
     public enum AuthMode {
+        AUTO,
         PREMIUM,
         TRUSTED_PROXY,
+        AUTHME,
         SPARK_LOGIN
     }
 
@@ -129,9 +131,10 @@ public record LinkedPlayerConfig(
         if (banSyncEnabled && (banSyncGuildId == null || banSyncGuildId.isBlank())) {
             throw new IllegalArgumentException("ban-sync.enabled requires ban-sync.guild-id");
         }
-        if (requireOnlineMode && authMode == AuthMode.TRUSTED_PROXY) {
+        if (requireOnlineMode
+            && (authMode == AuthMode.TRUSTED_PROXY || authMode == AuthMode.AUTHME)) {
             throw new IllegalArgumentException(
-                "auth.mode=TRUSTED_PROXY requires security.require-online-mode=false");
+                "auth.mode=" + authMode + " requires security.require-online-mode=false");
         }
         if (!requireOnlineMode && authMode == AuthMode.PREMIUM) {
             throw new IllegalArgumentException(
@@ -153,7 +156,7 @@ public record LinkedPlayerConfig(
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(
                 "Invalid auth.mode '" + rawAuthMode
-                    + "'. Supported values: PREMIUM, TRUSTED_PROXY, SPARK_LOGIN", e);
+                    + "'. Supported values: AUTO, PREMIUM, TRUSTED_PROXY, AUTHME, SPARK_LOGIN", e);
         }
 
         LinkedPlayerConfig config = new LinkedPlayerConfig(
@@ -186,10 +189,9 @@ public record LinkedPlayerConfig(
         if (!config.requireOnlineMode()) {
             plugin.getLogger().warning(
                 "security.require-online-mode is false (auth.mode=" + config.authMode() + "). "
-                    + "TRUSTED_PROXY requires Paper Velocity modern forwarding "
-                    + "(proxies.velocity.enabled=true, online-mode=true, and secret set in "
-                    + "paper-global.yml) PLUS backend network isolation (firewall/private network). "
-                    + "The plugin cannot independently verify backend network isolation.");
+                    + "Offline-mode UUIDs are never trusted without a verified identity provider "
+                    + "(TRUSTED_PROXY with Velocity modern forwarding + network isolation, or AUTHME "
+                    + "with AuthMeReloaded).");
         }
         return config;
     }

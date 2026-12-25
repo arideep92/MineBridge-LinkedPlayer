@@ -393,6 +393,61 @@ class LinkedPlayerCommandTest {
         }
     }
 
+    @Test
+    void authMeLogoutCancelsActiveAttemptAndBlocksInFlightCodeDelivery() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(tempDir.resolve("mc-authme-logout.db"))) {
+            db.initialize();
+            LinkingService service = newService(db);
+            Server server = mock(Server.class);
+            when(server.getOnlineMode()).thenReturn(false);
+            JavaPlugin plugin = mockPlugin(server);
+
+            java.util.concurrent.atomic.AtomicBoolean loggedIn =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+            PlayerAuthProvider authProvider = player -> loggedIn.get()
+                ? PlayerAuthProvider.AuthResult.authenticated(player.getUniqueId())
+                : PlayerAuthProvider.AuthResult.rejected("You must log in with AuthMe.");
+
+            List<Runnable> mainThreadQueue = new ArrayList<>();
+            CountDownLatch scheduled = new CountDownLatch(1);
+            LinkedPlayerCommand cmd = new LinkedPlayerCommand(
+                plugin, defaultConfig(), service, authProvider, () -> true,
+                task -> {
+                    mainThreadQueue.add(task);
+                    scheduled.countDown();
+                });
+
+            UUID mcUuid = UUID.randomUUID();
+            Player player = mockOnlinePlayer(server, mcUuid, "CrackedUser", true);
+            when(server.getPlayer(mcUuid)).thenReturn(player);
+
+            assertTrue(cmd.onCommand(player, mock(Command.class), "linkedplayer",
+                new String[] { "link" }));
+            assertTrue(scheduled.await(5, TimeUnit.SECONDS));
+
+            // Player logs out of AuthMe before main-thread delivery executes
+            loggedIn.set(false);
+            mainThreadQueue.forEach(Runnable::run);
+            verify(player, never()).sendMessage(anyString());
+
+            // Undelivered attempt must be cancelled
+            Thread.sleep(100);
+            assertEquals(LinkingService.LinkState.UNLINKED,
+                service.statusByMinecraft(mcUuid).get(5, TimeUnit.SECONDS).state());
+
+            // Explicit AuthMeSessionListener logout also cancels active attempts
+            loggedIn.set(true);
+            var started = service.startLinkingFromMinecraft(mcUuid, "CrackedUser")
+                .get(5, TimeUnit.SECONDS);
+            assertEquals(LinkingService.StartLinkStatus.CREATED, started.status());
+            AuthMeSessionListener listener = new AuthMeSessionListener(plugin, service);
+            listener.onAuthMeLogout(player);
+            Thread.sleep(100);
+            assertEquals(LinkingService.LinkState.UNLINKED,
+                service.statusByMinecraft(mcUuid).get(5, TimeUnit.SECONDS).state());
+        }
+    }
+
     private LinkingService newService(DatabaseManager db) throws Exception {
         HmacDigestService hmac = new HmacDigestService(
             HmacSecretFile.loadOrCreate(tempDir.resolve("hmac-" + UUID.randomUUID() + ".key")).secret());

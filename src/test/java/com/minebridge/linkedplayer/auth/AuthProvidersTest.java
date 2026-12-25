@@ -3,6 +3,8 @@ package com.minebridge.linkedplayer.auth;
 import org.bukkit.Server;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -95,6 +97,96 @@ class AuthProvidersTest {
             "OfflinePlayer:Alex".getBytes(StandardCharsets.UTF_8));
         Player player = mockPlayer(onlineServer, offlineUuid, "Alex", true);
         assertFalse(provider.verify(player).authenticated());
+    }
+
+    @Test
+    void authMeProviderAuthenticatesLoggedInCrackedPlayerAndRejectsUnauthenticatedOrDisabled() {
+        Server offlineServer = mock(Server.class);
+        when(offlineServer.getOnlineMode()).thenReturn(false);
+        PluginManager pm = mock(PluginManager.class);
+        when(offlineServer.getPluginManager()).thenReturn(pm);
+
+        // Missing AuthMe at startup fails closed
+        AuthMeAuthProvider.AuthMeBridge missingBridge = new AuthMeAuthProvider.AuthMeBridge() {
+            @Override public boolean isApiAvailable() { return false; }
+            @Override public boolean isPluginEnabled(Server server) { return false; }
+            @Override public boolean isAuthenticated(Player player) { return false; }
+        };
+        AuthMeAuthProvider missingProvider = new AuthMeAuthProvider(missingBridge);
+        assertThrows(IllegalStateException.class, () -> missingProvider.validateStartup(offlineServer));
+
+        // Present & enabled AuthMe
+        when(pm.getPlugin(AuthMeAuthProvider.AUTHME_PLUGIN_NAME)).thenReturn(mock(Plugin.class));
+        java.util.concurrent.atomic.AtomicBoolean pluginEnabled =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean loggedIn =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        AuthMeAuthProvider.AuthMeBridge bridge = new AuthMeAuthProvider.AuthMeBridge() {
+            @Override public boolean isApiAvailable() { return true; }
+            @Override public boolean isPluginEnabled(Server server) { return pluginEnabled.get(); }
+            @Override public boolean isAuthenticated(Player player) { return loggedIn.get(); }
+        };
+        AuthMeAuthProvider provider = new AuthMeAuthProvider(bridge);
+        provider.validateStartup(offlineServer);
+
+        UUID crackedUuid = UUID.nameUUIDFromBytes(
+            "OfflinePlayer:CrackedSteve".getBytes(StandardCharsets.UTF_8));
+        Player player = mockPlayer(offlineServer, crackedUuid, "CrackedSteve", true);
+
+        // Unauthenticated player rejected
+        assertFalse(provider.verify(player).authenticated());
+
+        // Authenticated player accepted with verified UUID
+        loggedIn.set(true);
+        PlayerAuthProvider.AuthResult ok = provider.verify(player);
+        assertTrue(ok.authenticated());
+        assertEquals(crackedUuid, ok.identityUuid());
+
+        // Logout transitions back to rejected
+        loggedIn.set(false);
+        assertFalse(provider.verify(player).authenticated());
+
+        // Runtime AuthMe disable fails closed even if loggedIn was true
+        loggedIn.set(true);
+        pluginEnabled.set(false);
+        assertFalse(provider.verify(player).authenticated());
+    }
+
+    @Test
+    void autoProviderSelectsStrongestProviderAndFailsClosedWithoutTrustedProvider() {
+        // 1. Online mode -> PREMIUM
+        Server onlineServer = mock(Server.class);
+        when(onlineServer.getOnlineMode()).thenReturn(true);
+        AutoAuthProvider autoOnline = new AutoAuthProvider(true);
+        autoOnline.validateStartup(onlineServer);
+        assertTrue(autoOnline.isAvailable());
+        assertTrue(autoOnline.resolvedProvider() instanceof PremiumAuthProvider);
+
+        // 2. Offline mode with Velocity modern forwarding -> TRUSTED_PROXY
+        YamlConfiguration validVelocity = new YamlConfiguration();
+        validVelocity.set("proxies.velocity.enabled", true);
+        validVelocity.set("proxies.velocity.online-mode", true);
+        validVelocity.set("proxies.velocity.secret", "shared-secret");
+        Server velocityServer = mockProxyServer(false, validVelocity);
+        AutoAuthProvider autoProxy = new AutoAuthProvider(false);
+        autoProxy.validateStartup(velocityServer);
+        assertTrue(autoProxy.isAvailable());
+        assertTrue(autoProxy.resolvedProvider() instanceof TrustedProxyAuthProvider);
+
+        // 3. Offline mode with no forwarding and no AuthMe -> fail closed
+        Server bareOffline = mockProxyServer(false, new YamlConfiguration());
+        when(bareOffline.getPluginManager()).thenReturn(mock(PluginManager.class));
+        AutoAuthProvider autoNone = new AutoAuthProvider(false);
+        autoNone.validateStartup(bareOffline);
+        assertFalse(autoNone.isAvailable());
+        Player p = mockPlayer(bareOffline, UUID.randomUUID(), "Anyone", true);
+        assertFalse(autoNone.verify(p).authenticated());
+
+        // 4. Offline mode when requireOnlineMode=true -> fail closed even if Velocity present
+        AutoAuthProvider autoStrict = new AutoAuthProvider(true);
+        autoStrict.validateStartup(velocityServer);
+        assertFalse(autoStrict.isAvailable());
+        assertFalse(autoStrict.verify(p).authenticated());
     }
 
     @SuppressWarnings("removal")

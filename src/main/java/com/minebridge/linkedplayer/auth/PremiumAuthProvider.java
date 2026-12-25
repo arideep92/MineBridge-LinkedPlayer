@@ -39,4 +39,9 @@ public final class PremiumAuthProvider implements PlayerAuthProvider {
         }
         return AuthResult.authenticated(uuid);
     }
+
+    @Override
+    public String getProviderName() {
+        return "PREMIUM (Online-Mode)";
+    }
 }

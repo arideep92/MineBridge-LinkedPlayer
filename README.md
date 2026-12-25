@@ -55,8 +55,10 @@ Configure `auth.mode` and `security.require-online-mode` in `plugins/MineBridge-
 
 | `auth.mode` | `security.require-online-mode` | Behavior & Requirements |
 | --- | --- | --- |
+| `AUTO` | `true` or `false` | Automatically selects `PREMIUM` (`online-mode=true`), `TRUSTED_PROXY` (Velocity modern forwarding when `require-online-mode=false`), or `AUTHME` (AuthMeReloaded when `require-online-mode=false`). Disables linking (fails closed) if no trusted provider is available. |
 | `PREMIUM` *(default)* | `true` | Requires Paper `online-mode=true`. Rejects offline-mode servers and offline (`OfflinePlayer:`) UUIDs. |
 | `TRUSTED_PROXY` | `false` | Requires Paper `online-mode=false` **and** Paper Velocity modern forwarding (`proxies.velocity.enabled: true`, `proxies.velocity.online-mode: true`, and a non-empty `proxies.velocity.secret` in `paper-global.yml`). Legacy BungeeCord forwarding is rejected. **Backend network isolation (firewall/private network) is mandatory and cannot be independently verified by this plugin.** |
+| `AUTHME` | `false` | For cracked/offline-mode servers running **AuthMeReloaded**. Verifies `AuthMeApi.getInstance().isAuthenticated(player)` before linking, cancels active attempts on AuthMe `LogoutEvent` / disconnect, and fails closed if AuthMe is missing or disabled. |
 | `SPARK_LOGIN` | `true` or `false` | **Unsupported.** Fails closed at startup and rejects all linking attempts because Spark Login's authentication API is not integrated. |
 
 ### Linking Code & Secret Security

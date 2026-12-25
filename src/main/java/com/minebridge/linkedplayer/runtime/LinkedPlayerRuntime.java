@@ -8,6 +8,8 @@ import com.minebridge.api.discord.DiscordGuildEventRegistrar;
 import com.minebridge.api.discord.DiscordGuildUnbanEvent;
 import com.minebridge.api.discord.DiscordRoleService;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
+import com.minebridge.linkedplayer.auth.AuthMeAuthProvider;
+import com.minebridge.linkedplayer.auth.AutoAuthProvider;
 import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.auth.PremiumAuthProvider;
 import com.minebridge.linkedplayer.auth.SparkLoginUnsupportedAuthProvider;
@@ -24,6 +26,7 @@ import com.minebridge.linkedplayer.discord.UnavailableDiscordRoleGateway;
 import com.minebridge.linkedplayer.domain.AuditLogger;
 import com.minebridge.linkedplayer.domain.LinkingService;
 import com.minebridge.linkedplayer.domain.SlidingWindowRateLimiter;
+import com.minebridge.linkedplayer.minecraft.AuthMeSessionListener;
 import com.minebridge.linkedplayer.minecraft.LinkedPlayerCommand;
 import com.minebridge.linkedplayer.security.HmacDigestService;
 import com.minebridge.linkedplayer.security.HmacSecretFile;
@@ -76,6 +79,7 @@ public final class LinkedPlayerRuntime {
     private volatile RoleSyncService roleSyncService;
     private volatile BanSyncService banSyncService;
     private volatile ScheduledExecutorService roleScheduler;
+    private volatile AuthMeSessionListener sessionListener;
 
     public LinkedPlayerRuntime(JavaPlugin plugin, LinkedPlayerConfig config) {
         this.plugin = plugin;
@@ -90,8 +94,15 @@ public final class LinkedPlayerRuntime {
             throw new IllegalStateException("Runtime has already been shut down");
         }
         try {
-            authProvider = createAuthProvider(config.authMode());
+            authProvider = createAuthProvider(config);
             authProvider.validateStartup(plugin.getServer());
+            plugin.getLogger().info("Selected identity provider: " + authProvider.getProviderName());
+            if (authProvider instanceof AutoAuthProvider auto && !auto.isAvailable()) {
+                plugin.getLogger().severe(
+                    "Account linking is DISABLED: server is running in offline-mode with no "
+                        + "trusted authentication provider (Velocity modern forwarding or AuthMeReloaded). "
+                        + "Offline UUIDs will never be trusted.");
+            }
 
             codeGenerator = new LinkingCodeGenerator();
 
@@ -215,6 +226,9 @@ public final class LinkedPlayerRuntime {
             roleSyncService, auditLogger);
         command.setExecutor(executor);
         command.setTabCompleter(executor);
+        AuthMeSessionListener listener = new AuthMeSessionListener(plugin, linkingService);
+        listener.register();
+        this.sessionListener = listener;
     }
 
     public void stopBukkitAdmission() {
@@ -273,6 +287,11 @@ public final class LinkedPlayerRuntime {
         ScheduledExecutorService scheduler = roleScheduler;
         if (scheduler != null) {
             scheduler.shutdownNow();
+        }
+        AuthMeSessionListener listener = sessionListener;
+        if (listener != null) {
+            listener.unregister();
+            sessionListener = null;
         }
 
         DatabaseManager db = database;
@@ -428,10 +447,12 @@ public final class LinkedPlayerRuntime {
         return started && !shutdown.get();
     }
 
-    private static PlayerAuthProvider createAuthProvider(LinkedPlayerConfig.AuthMode mode) {
-        return switch (mode) {
+    private static PlayerAuthProvider createAuthProvider(LinkedPlayerConfig config) {
+        return switch (config.authMode()) {
+            case AUTO -> new AutoAuthProvider(config.requireOnlineMode());
             case PREMIUM -> new PremiumAuthProvider();
             case TRUSTED_PROXY -> new TrustedProxyAuthProvider();
+            case AUTHME -> new AuthMeAuthProvider();
             case SPARK_LOGIN -> new SparkLoginUnsupportedAuthProvider();
         };
     }

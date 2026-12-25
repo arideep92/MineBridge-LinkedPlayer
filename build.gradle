@@ -73,3 +73,49 @@ tasks.named('shadowJar', Jar) {
 tasks.named('build') {
     dependsOn tasks.named('shadowJar')
 }
+
+tasks.register('verifyLinkedPlayerJar') {
+    group = 'verification'
+    description = 'Verifies dependency isolation in the LinkedPlayer Shadow JAR.'
+    dependsOn tasks.named('shadowJar')
+
+    doLast {
+        def jarFile = tasks.named('shadowJar', Jar).get().archiveFile.get().asFile
+        if (!jarFile.exists()) {
+            throw new GradleException("Expected LinkedPlayer Shadow JAR not found: ${jarFile}")
+        }
+        def forbiddenPrefixes = [
+            'net/dv8tion/',
+            'com/minebridge/api/',
+            'com/minebridge/core/',
+            'com/minebridge/MineBridge',
+            'org/bukkit/',
+            'io/papermc/'
+        ]
+        boolean hasPluginYml = false
+        boolean hasSqlite = false
+        new java.util.jar.JarFile(jarFile).withCloseable { jf ->
+            jf.entries().each { entry ->
+                if (entry.name == 'plugin.yml') {
+                    hasPluginYml = true
+                }
+                if (entry.name == 'org/sqlite/JDBC.class') {
+                    hasSqlite = true
+                }
+                if (forbiddenPrefixes.any { entry.name.startsWith(it) }) {
+                    throw new GradleException("Forbidden dependency leaked into LinkedPlayer JAR: ${entry.name}")
+                }
+            }
+        }
+        if (!hasPluginYml) {
+            throw new GradleException('LinkedPlayer Shadow JAR is missing plugin.yml')
+        }
+        if (!hasSqlite) {
+            throw new GradleException('LinkedPlayer Shadow JAR is missing shaded SQLite JDBC driver')
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyLinkedPlayerJar')
+}
