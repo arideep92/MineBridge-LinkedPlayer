@@ -444,6 +444,63 @@ public final class LinkAttemptRepository {
         }
     }
 
+    /**
+     * Read-only lookup of the Minecraft UUID for a specific non-expired pending confirmation
+     * attempt owned by {@code discordId}, without mutating expired rows.
+     */
+    public CompletableFuture<Optional<String>> findUnexpiredMinecraftUuidForConfirmAttempt(
+        String attemptId,
+        String discordId,
+        Instant now) {
+        return database.inWriteTransaction(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT minecraft_uuid
+                FROM link_attempt
+                WHERE attempt_id = ?
+                  AND initiator_discord_id = ?
+                  AND state = 'AWAITING_DISCORD_CONFIRMATION'
+                  AND confirmation_expires_at > ?
+                """)) {
+                statement.setString(1, attemptId);
+                statement.setString(2, discordId);
+                statement.setLong(3, now.getEpochSecond());
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.ofNullable(row.getString("minecraft_uuid"));
+                }
+            }
+        });
+    }
+
+    /**
+     * Read-only lookup of the Minecraft UUID for a non-expired pending confirmation
+     * attempt owned by {@code discordId}, without mutating expired rows.
+     */
+    public CompletableFuture<Optional<String>> findUnexpiredMinecraftUuidForConfirm(
+        String discordId,
+        Instant now) {
+        return database.inWriteTransaction(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT minecraft_uuid
+                FROM link_attempt
+                WHERE initiator_discord_id = ?
+                  AND state = 'AWAITING_DISCORD_CONFIRMATION'
+                  AND confirmation_expires_at > ?
+                """)) {
+                statement.setString(1, discordId);
+                statement.setLong(2, now.getEpochSecond());
+                try (ResultSet row = statement.executeQuery()) {
+                    if (!row.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.ofNullable(row.getString("minecraft_uuid"));
+                }
+            }
+        });
+    }
+
     public CompletableFuture<Optional<ActiveAttempt>> findActiveAttemptByDiscord(
         String discordId,
         Instant now) {

@@ -1,5 +1,6 @@
 package com.minebridge.linkedplayer.domain;
 
+import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.security.HmacDigestService;
 import com.minebridge.linkedplayer.security.LinkingCodeGenerator;
 import com.minebridge.linkedplayer.storage.LinkAttemptRepository;
@@ -7,6 +8,7 @@ import com.minebridge.linkedplayer.storage.LinkAttemptRepository;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -18,6 +20,10 @@ import java.util.logging.Logger;
  * Transport-independent domain service for Minecraft-Discord account linking.
  */
 public final class LinkingService {
+    @FunctionalInterface
+    public interface MinecraftAuthVerifier {
+        CompletableFuture<PlayerAuthProvider.AuthResult> verify(UUID minecraftUuid);
+    }
     private static final Logger LOGGER = Logger.getLogger(LinkingService.class.getName());
 
     public static final Duration CODE_TTL = Duration.ofMinutes(5);
@@ -36,6 +42,8 @@ public final class LinkingService {
     private final int maxCodeGenerationAttempts;
     private final int maxFailedEntriesPerCode;
     private final AuditLogger auditLogger;
+    private volatile MinecraftAuthVerifier authVerifier =
+        uuid -> CompletableFuture.completedFuture(PlayerAuthProvider.AuthResult.authenticated(uuid));
 
     /**
      * Compatibility constructor using the default TTLs ({@link #CODE_TTL},
@@ -172,69 +180,87 @@ public final class LinkingService {
         if (!isValidMinecraftUuid(minecraftUuid) || !isValidPlayerName(playerName)) {
             return CompletableFuture.completedFuture(RedeemResult.INVALID_IDENTITY);
         }
-        if (!minecraftRedeemLimiter.tryAcquire(minecraftUuid.toString())) {
-            return CompletableFuture.completedFuture(RedeemResult.RATE_LIMITED);
-        }
+        return safeVerifyAuth(minecraftUuid).thenCompose(auth -> {
+            if (!isStrictlyAuthenticated(auth, minecraftUuid)) {
+                audit(AuditEvents.AUTH_FAILURE, AuditEvent.REJECTED, null,
+                    minecraftUuid.toString(), "MINECRAFT_SELF", minecraftUuid.toString(),
+                    "legacy-redeem;minecraft-auth-" + authStateLabel(auth));
+                return CompletableFuture.completedFuture(RedeemResult.INVALID_OR_UNAVAILABLE);
+            }
+            if (!minecraftRedeemLimiter.tryAcquire(minecraftUuid.toString())) {
+                return CompletableFuture.completedFuture(RedeemResult.RATE_LIMITED);
+            }
 
-        Optional<String> normalized = CodeNormalizer.normalize(rawCode);
-        if (normalized.isEmpty()) {
-            return CompletableFuture.completedFuture(RedeemResult.INVALID_CODE);
-        }
+            Optional<String> normalized = CodeNormalizer.normalize(rawCode);
+            if (normalized.isEmpty()) {
+                return CompletableFuture.completedFuture(RedeemResult.INVALID_CODE);
+            }
 
-        Instant now = clock.instant();
-        Instant confirmationExpiresAt = now.plus(confirmationTtl);
-        byte[] digest = digestService.digest(normalized.get());
+            Instant now = clock.instant();
+            Instant confirmationExpiresAt = now.plus(confirmationTtl);
+            byte[] digest = digestService.digest(normalized.get());
 
-        return repository.claimByDigest(
-                digest,
-                minecraftUuid.toString(),
-                playerName,
-                now,
-                confirmationExpiresAt)
-            .thenApply(result -> {
-                RedeemResult mapped = switch (result) {
-                    case CLAIMED -> RedeemResult.CLAIMED;
-                    case EXPIRED -> RedeemResult.EXPIRED;
-                    case CONFLICT -> RedeemResult.CONFLICT;
-                    case NOT_FOUND, INVALID_STATE -> RedeemResult.INVALID_OR_UNAVAILABLE;
-                };
-                if (mapped == RedeemResult.CLAIMED) {
-                    audit(AuditEvents.CODE_ACCEPTED, AuditEvent.SUCCESS, null,
-                        minecraftUuid.toString(), "MINECRAFT_SELF",
-                        minecraftUuid.toString(), "legacy-redeem");
-                } else {
-                    audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, null,
-                        minecraftUuid.toString(), "MINECRAFT_SELF",
-                        minecraftUuid.toString(),
-                        "legacy-redeem:" + mapped.name().toLowerCase(java.util.Locale.ROOT));
-                }
-                return mapped;
-            });
+            return repository.claimByDigest(
+                    digest,
+                    minecraftUuid.toString(),
+                    playerName,
+                    now,
+                    confirmationExpiresAt)
+                .thenApply(result -> {
+                    RedeemResult mapped = switch (result) {
+                        case CLAIMED -> RedeemResult.CLAIMED;
+                        case EXPIRED -> RedeemResult.EXPIRED;
+                        case CONFLICT -> RedeemResult.CONFLICT;
+                        case NOT_FOUND, INVALID_STATE -> RedeemResult.INVALID_OR_UNAVAILABLE;
+                    };
+                    if (mapped == RedeemResult.CLAIMED) {
+                        audit(AuditEvents.CODE_ACCEPTED, AuditEvent.SUCCESS, null,
+                            minecraftUuid.toString(), "MINECRAFT_SELF",
+                            minecraftUuid.toString(), "legacy-redeem");
+                    } else {
+                        audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, null,
+                            minecraftUuid.toString(), "MINECRAFT_SELF",
+                            minecraftUuid.toString(),
+                            "legacy-redeem:" + mapped.name().toLowerCase(Locale.ROOT));
+                    }
+                    return mapped;
+                });
+        });
+    }
+
+    public void setAuthVerifier(MinecraftAuthVerifier authVerifier) {
+        this.authVerifier = Objects.requireNonNull(authVerifier, "authVerifier");
     }
 
     public CompletableFuture<ConfirmResult> confirmLinking(String discordUserId) {
         if (!isValidDiscordSnowflake(discordUserId)) {
             return CompletableFuture.completedFuture(ConfirmResult.INVALID_IDENTITY);
         }
-        return repository.confirmByDiscord(discordUserId, clock::instant)
-            .thenCompose(result -> {
-                ConfirmResult mapped = switch (result) {
-                    case CONFIRMED -> ConfirmResult.CONFIRMED;
-                    case ALREADY_LINKED -> ConfirmResult.ALREADY_LINKED;
-                    case EXPIRED -> ConfirmResult.EXPIRED;
-                    case CONFLICT -> ConfirmResult.CONFLICT;
-                    case NOT_FOUND, UNAUTHORIZED, INVALID_STATE -> ConfirmResult.NOT_FOUND;
-                };
-                if (mapped == ConfirmResult.CONFIRMED || mapped == ConfirmResult.ALREADY_LINKED) {
-                    return repository.findLinkByDiscord(discordUserId)
-                        .thenApply(link -> {
-                            audit(AuditEvents.LINK_CONFIRMED, AuditEvent.SUCCESS, discordUserId,
-                                link.map(LinkAttemptRepository.PermanentLink::minecraftUuid).orElse(null),
-                                "DISCORD_SELF", discordUserId, "confirm-command");
-                            return mapped;
-                        });
+        return verifyActiveMinecraftBeforeConfirm(discordUserId, "confirm-command")
+            .thenCompose(allowed -> {
+                if (!allowed) {
+                    return CompletableFuture.completedFuture(ConfirmResult.NOT_FOUND);
                 }
-                return CompletableFuture.completedFuture(mapped);
+                return repository.confirmByDiscord(discordUserId, clock::instant)
+                    .thenCompose(result -> {
+                        ConfirmResult mapped = switch (result) {
+                            case CONFIRMED -> ConfirmResult.CONFIRMED;
+                            case ALREADY_LINKED -> ConfirmResult.ALREADY_LINKED;
+                            case EXPIRED -> ConfirmResult.EXPIRED;
+                            case CONFLICT -> ConfirmResult.CONFLICT;
+                            case NOT_FOUND, UNAUTHORIZED, INVALID_STATE -> ConfirmResult.NOT_FOUND;
+                        };
+                        if (mapped == ConfirmResult.CONFIRMED || mapped == ConfirmResult.ALREADY_LINKED) {
+                            return repository.findLinkByDiscord(discordUserId)
+                                .thenApply(link -> {
+                                    audit(AuditEvents.LINK_CONFIRMED, AuditEvent.SUCCESS, discordUserId,
+                                        link.map(LinkAttemptRepository.PermanentLink::minecraftUuid).orElse(null),
+                                        "DISCORD_SELF", discordUserId, "confirm-command");
+                                    return mapped;
+                                });
+                        }
+                        return CompletableFuture.completedFuture(mapped);
+                    });
             });
     }
 
@@ -405,14 +431,23 @@ public final class LinkingService {
             return CompletableFuture.completedFuture(
                 new StartLinkResult(StartLinkStatus.INVALID_IDENTITY, null, null));
         }
-        if (!minecraftStartLimiter.tryAcquire(minecraftUuid.toString())) {
-            audit(AuditEvents.LINK_STARTED, AuditEvent.REJECTED, null,
-                minecraftUuid.toString(), "MINECRAFT_SELF", minecraftUuid.toString(),
-                "rate-limited");
-            return CompletableFuture.completedFuture(
-                new StartLinkResult(StartLinkStatus.RATE_LIMITED, null, null));
-        }
-        return createMcAttempt(minecraftUuid, playerName, 0);
+        return safeVerifyAuth(minecraftUuid).thenCompose(auth -> {
+            if (!isStrictlyAuthenticated(auth, minecraftUuid)) {
+                audit(AuditEvents.AUTH_FAILURE, AuditEvent.REJECTED, null,
+                    minecraftUuid.toString(), "MINECRAFT_SELF", minecraftUuid.toString(),
+                    "minecraft-link;minecraft-auth-" + authStateLabel(auth));
+                return CompletableFuture.completedFuture(
+                    new StartLinkResult(StartLinkStatus.INVALID_IDENTITY, null, null));
+            }
+            if (!minecraftStartLimiter.tryAcquire(minecraftUuid.toString())) {
+                audit(AuditEvents.LINK_STARTED, AuditEvent.REJECTED, null,
+                    minecraftUuid.toString(), "MINECRAFT_SELF", minecraftUuid.toString(),
+                    "rate-limited");
+                return CompletableFuture.completedFuture(
+                    new StartLinkResult(StartLinkStatus.RATE_LIMITED, null, null));
+            }
+            return createMcAttempt(minecraftUuid, playerName, 0);
+        });
     }
 
     private CompletableFuture<StartLinkResult> createMcAttempt(
@@ -498,36 +533,56 @@ public final class LinkingService {
         byte[] digest = digestService.digest(normalized.get());
         return repository.enterCodeByDigest(
                 digest, discordUserId, now, confirmationExpiresAt, maxFailedEntriesPerCode)
-            .thenApply(entry -> switch (entry.outcome()) {
+            .thenCompose(entry -> switch (entry.outcome()) {
                 case ENTERED -> {
-                    audit(AuditEvents.CODE_ACCEPTED, AuditEvent.SUCCESS, discordUserId,
-                        entry.minecraftUuid(), "DISCORD_SELF", discordUserId,
-                        "attempt-bound");
-                    yield new EnterCodeOutcome(EnterCodeResult.ENTERED, entry.attemptId(),
-                        entry.minecraftUuid() == null ? null : UUID.fromString(entry.minecraftUuid()),
-                        entry.playerName(), entry.confirmationExpiresAt());
+                    UUID mcUuid = entry.minecraftUuid() == null
+                        ? null : UUID.fromString(entry.minecraftUuid());
+                    if (mcUuid == null) {
+                        yield CompletableFuture.completedFuture(
+                            EnterCodeOutcome.of(EnterCodeResult.INVALID_OR_UNAVAILABLE));
+                    }
+                    yield safeVerifyAuth(mcUuid).thenCompose(auth -> {
+                        if (isStrictlyAuthenticated(auth, mcUuid)) {
+                            audit(AuditEvents.CODE_ACCEPTED, AuditEvent.SUCCESS, discordUserId,
+                                entry.minecraftUuid(), "DISCORD_SELF", discordUserId,
+                                "attempt-bound");
+                            return CompletableFuture.completedFuture(
+                                new EnterCodeOutcome(EnterCodeResult.ENTERED, entry.attemptId(),
+                                    mcUuid, entry.playerName(), entry.confirmationExpiresAt()));
+                        }
+                        String stateLabel = authStateLabel(auth);
+                        audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, discordUserId,
+                            entry.minecraftUuid(), "DISCORD_SELF", discordUserId,
+                            "minecraft-auth-" + stateLabel);
+                        return repository.cancelActiveForUuid(entry.minecraftUuid(), clock.instant())
+                            .thenApply(ignored -> EnterCodeOutcome.of(EnterCodeResult.INVALID_OR_UNAVAILABLE));
+                    });
                 }
                 case ALREADY_LINKED -> {
                     audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, discordUserId, null,
                         "DISCORD_SELF", discordUserId, "already-linked");
-                    yield EnterCodeOutcome.of(EnterCodeResult.ALREADY_LINKED);
+                    yield CompletableFuture.completedFuture(
+                        EnterCodeOutcome.of(EnterCodeResult.ALREADY_LINKED));
                 }
                 case CONFLICT -> {
                     audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, discordUserId,
                         entry.minecraftUuid(), "DISCORD_SELF", discordUserId, "conflict");
-                    yield EnterCodeOutcome.of(EnterCodeResult.CONFLICT);
+                    yield CompletableFuture.completedFuture(
+                        EnterCodeOutcome.of(EnterCodeResult.CONFLICT));
                 }
                 case TOO_MANY_FAILURES -> {
                     audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, discordUserId,
                         entry.minecraftUuid(), "DISCORD_SELF", discordUserId,
                         "per-code-failure-limit");
-                    yield EnterCodeOutcome.of(EnterCodeResult.TOO_MANY_FAILURES);
+                    yield CompletableFuture.completedFuture(
+                        EnterCodeOutcome.of(EnterCodeResult.TOO_MANY_FAILURES));
                 }
                 case NOT_FOUND, EXPIRED, INVALID_STATE -> {
                     audit(AuditEvents.CODE_REJECTED, AuditEvent.REJECTED, discordUserId, null,
                         "DISCORD_SELF", discordUserId,
-                        entry.outcome().name().toLowerCase(java.util.Locale.ROOT));
-                    yield EnterCodeOutcome.of(EnterCodeResult.INVALID_OR_UNAVAILABLE);
+                        entry.outcome().name().toLowerCase(Locale.ROOT));
+                    yield CompletableFuture.completedFuture(
+                        EnterCodeOutcome.of(EnterCodeResult.INVALID_OR_UNAVAILABLE));
                 }
             });
     }
@@ -543,29 +598,110 @@ public final class LinkingService {
             || !isValidDiscordSnowflake(discordUserId)) {
             return CompletableFuture.completedFuture(ConfirmResult.INVALID_IDENTITY);
         }
-        return repository.confirm(attemptId, discordUserId, clock.instant())
-            .thenCompose(result -> {
-                ConfirmResult mapped = switch (result) {
-                    case CONFIRMED -> ConfirmResult.CONFIRMED;
-                    case ALREADY_LINKED -> ConfirmResult.ALREADY_LINKED;
-                    case EXPIRED -> ConfirmResult.EXPIRED;
-                    case CONFLICT -> ConfirmResult.CONFLICT;
-                    case NOT_FOUND, UNAUTHORIZED, INVALID_STATE -> ConfirmResult.NOT_FOUND;
-                };
-                if (mapped == ConfirmResult.CONFIRMED || mapped == ConfirmResult.ALREADY_LINKED) {
-                    return repository.findLinkByDiscord(discordUserId)
-                        .thenApply(link -> {
-                            audit(AuditEvents.LINK_CONFIRMED, AuditEvent.SUCCESS, discordUserId,
-                                link.map(LinkAttemptRepository.PermanentLink::minecraftUuid).orElse(null),
-                                "DISCORD_SELF", discordUserId, "attemptId=" + attemptId);
-                            return mapped;
-                        });
+        return verifyActiveMinecraftBeforeConfirmAttempt(attemptId, discordUserId, "attemptId=" + attemptId)
+            .thenCompose(allowed -> {
+                if (!allowed) {
+                    return CompletableFuture.completedFuture(ConfirmResult.NOT_FOUND);
                 }
-                audit(AuditEvents.LINK_CONFIRMED, AuditEvent.REJECTED, discordUserId, null,
-                    "DISCORD_SELF", discordUserId,
-                    "attemptId=" + attemptId + ";outcome=" + mapped.name().toLowerCase(java.util.Locale.ROOT));
-                return CompletableFuture.completedFuture(mapped);
+                return repository.confirm(attemptId, discordUserId, clock.instant())
+                    .thenCompose(result -> {
+                        ConfirmResult mapped = switch (result) {
+                            case CONFIRMED -> ConfirmResult.CONFIRMED;
+                            case ALREADY_LINKED -> ConfirmResult.ALREADY_LINKED;
+                            case EXPIRED -> ConfirmResult.EXPIRED;
+                            case CONFLICT -> ConfirmResult.CONFLICT;
+                            case NOT_FOUND, UNAUTHORIZED, INVALID_STATE -> ConfirmResult.NOT_FOUND;
+                        };
+                        if (mapped == ConfirmResult.CONFIRMED || mapped == ConfirmResult.ALREADY_LINKED) {
+                            return repository.findLinkByDiscord(discordUserId)
+                                .thenApply(link -> {
+                                    audit(AuditEvents.LINK_CONFIRMED, AuditEvent.SUCCESS, discordUserId,
+                                        link.map(LinkAttemptRepository.PermanentLink::minecraftUuid).orElse(null),
+                                        "DISCORD_SELF", discordUserId, "attemptId=" + attemptId);
+                                    return mapped;
+                                });
+                        }
+                        audit(AuditEvents.LINK_CONFIRMED, AuditEvent.REJECTED, discordUserId, null,
+                            "DISCORD_SELF", discordUserId,
+                            "attemptId=" + attemptId + ";outcome=" + mapped.name().toLowerCase(Locale.ROOT));
+                        return CompletableFuture.completedFuture(mapped);
+                    });
             });
+    }
+
+    private CompletableFuture<Boolean> verifyActiveMinecraftBeforeConfirm(
+            String discordUserId, String detail) {
+        return repository.findUnexpiredMinecraftUuidForConfirm(discordUserId, clock.instant())
+            .thenCompose(mcUuidOpt -> verifyFoundMinecraftUuid(mcUuidOpt, discordUserId, detail));
+    }
+
+    private CompletableFuture<Boolean> verifyActiveMinecraftBeforeConfirmAttempt(
+            String attemptId, String discordUserId, String detail) {
+        return repository.findUnexpiredMinecraftUuidForConfirmAttempt(attemptId, discordUserId, clock.instant())
+            .thenCompose(mcUuidOpt -> verifyFoundMinecraftUuid(mcUuidOpt, discordUserId, detail));
+    }
+
+    private CompletableFuture<Boolean> verifyFoundMinecraftUuid(
+            Optional<String> mcUuidOpt, String discordUserId, String detail) {
+        if (mcUuidOpt.isEmpty()) {
+            return CompletableFuture.completedFuture(true);
+        }
+        String mcUuidRaw = mcUuidOpt.get();
+        if (mcUuidRaw == null || mcUuidRaw.isBlank()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        UUID mcUuid = UUID.fromString(mcUuidRaw);
+        return safeVerifyAuth(mcUuid).thenCompose(auth -> {
+            if (isStrictlyAuthenticated(auth, mcUuid)) {
+                return CompletableFuture.completedFuture(true);
+            }
+            String stateLabel = authStateLabel(auth);
+            audit(AuditEvents.LINK_CONFIRMED, AuditEvent.REJECTED, discordUserId,
+                mcUuidRaw, "DISCORD_SELF", discordUserId,
+                detail + ";minecraft-auth-" + stateLabel);
+            return repository.cancelActiveForUuid(mcUuidRaw, clock.instant())
+                .thenApply(ignored -> false);
+        });
+    }
+
+    private CompletableFuture<PlayerAuthProvider.AuthResult> safeVerifyAuth(UUID minecraftUuid) {
+        try {
+            CompletableFuture<PlayerAuthProvider.AuthResult> future = authVerifier.verify(minecraftUuid);
+            if (future == null) {
+                return CompletableFuture.completedFuture(
+                    PlayerAuthProvider.AuthResult.unknown("Authentication verifier returned null future."));
+            }
+            return future.handle((res, err) -> {
+                if (err != null) {
+                    LOGGER.log(Level.WARNING,
+                        "Authentication verification failed for UUID " + minecraftUuid, err);
+                    return PlayerAuthProvider.AuthResult.unknown("Authentication verifier threw an exception.");
+                }
+                return res != null
+                    ? res
+                    : PlayerAuthProvider.AuthResult.unknown("Authentication verifier returned null.");
+            });
+        } catch (Throwable t) {
+            LOGGER.log(Level.WARNING,
+                "Authentication verification threw synchronously for UUID " + minecraftUuid, t);
+            return CompletableFuture.completedFuture(
+                PlayerAuthProvider.AuthResult.unknown("Authentication verifier threw an exception."));
+        }
+    }
+
+    private static boolean isStrictlyAuthenticated(PlayerAuthProvider.AuthResult auth, UUID expectedUuid) {
+        return auth != null
+            && auth.state() == PlayerAuthProvider.AuthState.AUTHENTICATED
+            && auth.authenticated()
+            && auth.identityUuid() != null
+            && !PlayerAuthProvider.isZeroUuid(auth.identityUuid())
+            && auth.identityUuid().equals(expectedUuid);
+    }
+
+    private static String authStateLabel(PlayerAuthProvider.AuthResult auth) {
+        return auth == null || auth.state() == null
+            ? "unknown"
+            : auth.state().name().toLowerCase(Locale.ROOT);
     }
 
     /** Cancels one specific attempt, only for its initiating Discord user. */

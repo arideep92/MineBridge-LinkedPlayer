@@ -96,6 +96,9 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         Command command,
         String label,
         String[] args) {
+        if (args.length >= 1 && "reload".equalsIgnoreCase(args[0])) {
+            return handleReload(sender, args);
+        }
         if (!(sender instanceof Player player)) {
             sender.sendMessage("This command can only be executed by an online player.");
             return true;
@@ -105,7 +108,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
             return true;
         }
         if (args.length == 0) {
-            sendUsage(player);
+            sendHelp(player);
             return true;
         }
 
@@ -126,13 +129,31 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         };
     }
 
+    private boolean handleReload(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("linkedplayer.admin")) {
+            sender.sendMessage("You do not have permission to reload MineBridge-LinkedPlayer.");
+            return true;
+        }
+        if (args.length != 1) {
+            sender.sendMessage("Usage: /linkedplayer reload");
+            return true;
+        }
+        if (plugin instanceof com.minebridge.linkedplayer.LinkedPlayerPlugin lp) {
+            com.minebridge.linkedplayer.LinkedPlayerPlugin.ReloadResult result = lp.reloadRuntime();
+            sender.sendMessage(result.message());
+            return true;
+        }
+        sender.sendMessage("Reload is unavailable in this runtime.");
+        return true;
+    }
+
     private boolean handleLink(Player player) {
         if (!player.hasPermission(config.redeemPermission())) {
             player.sendMessage("You do not have permission to redeem a linking code.");
             return true;
         }
         PlayerAuthProvider.AuthResult auth = verifyPlayer(player, "link");
-        if (!auth.authenticated()) {
+        if (auth.state() != PlayerAuthProvider.AuthState.AUTHENTICATED || !auth.authenticated()) {
             auditAuthFailure(auth.identityUuid(), "link", auth.failureReason());
             player.sendMessage(auth.failureReason());
             return true;
@@ -322,20 +343,26 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         try {
             PlayerAuthProvider.AuthResult result =
                 Objects.requireNonNull(authProvider.verify(player), "Auth provider returned null");
-            if (!result.authenticated()
-                && (result.failureReason() == null || result.failureReason().isBlank())) {
-                return PlayerAuthProvider.AuthResult.rejected(
-                    "Your Minecraft identity could not be verified.");
+            boolean strictlyAuthed = result.state() == PlayerAuthProvider.AuthState.AUTHENTICATED
+                && result.authenticated();
+            if (!strictlyAuthed) {
+                if (result.failureReason() == null || result.failureReason().isBlank()) {
+                    return PlayerAuthProvider.AuthResult.rejected(
+                        "Your Minecraft identity could not be verified.");
+                }
+                return result.authenticated()
+                    ? PlayerAuthProvider.AuthResult.unknown(result.failureReason())
+                    : result;
             }
-            if (result.authenticated() && result.identityUuid() == null) {
+            if (PlayerAuthProvider.isZeroUuid(result.identityUuid())) {
                 throw new IllegalStateException(
-                    "Authentication provider accepted a player without an identity UUID");
+                    "Authentication provider accepted a player without a valid identity UUID");
             }
             return result;
         } catch (RuntimeException failure) {
             plugin.getLogger().log(Level.SEVERE,
                 "Minecraft authentication provider failed [command=" + commandName + "]", failure);
-            return PlayerAuthProvider.AuthResult.rejected(GENERIC_ERROR);
+            return PlayerAuthProvider.AuthResult.unknown(GENERIC_ERROR);
         }
     }
 
@@ -398,7 +425,7 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
     }
 
     private static void sendUsage(Player player) {
-        player.sendMessage("Usage: /linkedplayer <link|status|unlink|help>");
+        player.sendMessage("Usage: /linkedplayer <link|status|unlink|help|reload>");
     }
 
     @Override
@@ -407,17 +434,22 @@ public final class LinkedPlayerCommand implements CommandExecutor, TabCompleter 
         Command command,
         String alias,
         String[] args) {
-        if (!(sender instanceof Player player) || args.length != 1) {
+        if (args.length != 1) {
             return List.of();
         }
         String prefix = args[0].toLowerCase(Locale.ROOT);
-        return List.of("link", "help", "status", "unlink", "redeem").stream()
+        if (!(sender instanceof Player player)) {
+            return sender.hasPermission("linkedplayer.admin") && "reload".startsWith(prefix)
+                ? List.of("reload") : List.of();
+        }
+        return List.of("link", "help", "status", "unlink", "redeem", "reload").stream()
             .filter(sub -> sub.startsWith(prefix))
             .filter(sub -> switch (sub) {
                 case "link", "redeem" -> player.hasPermission(config.redeemPermission());
                 case "help" -> true;
                 case "status" -> player.hasPermission(config.statusPermission());
                 case "unlink" -> player.hasPermission(config.unlinkPermission());
+                case "reload" -> player.hasPermission("linkedplayer.admin");
                 default -> false;
             })
             .toList();

@@ -1,15 +1,20 @@
 name: MineBridge-LinkedPlayer
 main: com.minebridge.linkedplayer.LinkedPlayerPlugin
-version: 1.0.0
+version: 1.1.0
 api-version: '1.21'
 depend:
   - MineBridge
 softdepend:
+  - floodgate
   - AuthMe
+  - nLogin
+  - OpeNLogin
+  - LibreLogin
+  - LoginSecurity
 commands:
   linkedplayer:
     description: Link or manage your Discord account (start with /linkedplayer link)
-    usage: /linkedplayer <link|status|unlink|help|redeem <code>>
+    usage: /linkedplayer <link|status|unlink|help|reload>
 permissions:
   linkedplayer.redeem:
     description: Allows requesting a linking code (/linkedplayer link) and legacy code redemption
@@ -20,3 +25,6 @@ permissions:
   linkedplayer.unlink:
     description: Allows unlinking your Minecraft account from Discord
     default: true
+  linkedplayer.admin:
+    description: Allows reloading MineBridge-LinkedPlayer configuration and runtime
+    default: op

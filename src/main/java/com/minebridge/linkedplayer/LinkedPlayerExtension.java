@@ -20,8 +20,8 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
         ExtensionDescriptor descriptor = ExtensionDescriptor.builder()
             .id("linkedplayer")
             .name("MineBridge LinkedPlayer")
-            .version("1.0.0")
-            .minimumApiVersion(new ApiVersion(1, 1, 0))
+            .version("1.1.0")
+            .minimumApiVersion(new ApiVersion(1, 3, 0))
             .description("Secure Minecraft-Discord account linking")
             .build();
 
@@ -47,6 +47,27 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
         if (enableRequested) {
             runtime.extensionEnabled(pendingEnableContext);
         }
+    }
+
+    /**
+     * Atomically swaps the attached runtime during a reload without losing the
+     * active MineBridge extension context or duplicating registration callbacks.
+     */
+    synchronized void replaceRuntime(LinkedPlayerRuntime nextRuntime) {
+        java.util.Objects.requireNonNull(nextRuntime, "nextRuntime");
+        if (disabled) {
+            nextRuntime.shutdownOnce();
+            return;
+        }
+        this.runtime = nextRuntime;
+        this.runtimeAttached = true;
+        if (enableRequested && pendingEnableContext != null) {
+            nextRuntime.extensionEnabled(pendingEnableContext);
+        }
+    }
+
+    synchronized MineBridgeExtensionContext currentContext() {
+        return pendingEnableContext;
     }
 
     @Override
@@ -101,5 +122,9 @@ public final class LinkedPlayerExtension implements MineBridgeExtension {
 
     synchronized boolean isEnabled() {
         return enableRequested && runtimeAttached && !disabled;
+    }
+
+    synchronized boolean isDisabled() {
+        return disabled;
     }
 }

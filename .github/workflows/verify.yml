@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: arideep92/MineBridge-API
-          ref: fbc1d016d5a2061d039b4cb9a06dc407d4908274
+          ref: 4aceded6978ba66264068646569f3dd55a19e040
           path: api
       - uses: actions/setup-java@v4
         with:

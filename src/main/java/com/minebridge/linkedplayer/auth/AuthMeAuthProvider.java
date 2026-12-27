@@ -32,14 +32,44 @@ public final class AuthMeAuthProvider implements PlayerAuthProvider {
     }
 
     @Override
+    public String getId() {
+        return "authme";
+    }
+
+    @Override
+    public AvailabilityReport checkAvailability(Server server) {
+        if (server == null) {
+            return new AvailabilityReport(AvailabilityStatus.AVAILABLE, "Headless mode");
+        }
+        if (!isPluginInstalled(server)) {
+            return new AvailabilityReport(AvailabilityStatus.NOT_INSTALLED,
+                "Plugin '" + AUTHME_PLUGIN_NAME + "' is not installed.");
+        }
+        if (!bridge.isPluginEnabled(server)) {
+            return new AvailabilityReport(AvailabilityStatus.DISABLED,
+                "Plugin '" + AUTHME_PLUGIN_NAME + "' is installed but not enabled.");
+        }
+        if (!bridge.isApiAvailable()) {
+            return new AvailabilityReport(AvailabilityStatus.API_UNAVAILABLE,
+                "AuthMe API class '" + AUTHME_API_CLASS + "' or required methods are unavailable.");
+        }
+        if (!bridge.isApiInitialized()) {
+            return new AvailabilityReport(AvailabilityStatus.API_NOT_INITIALIZED,
+                "AuthMe API getInstance() returned null (not initialized yet).");
+        }
+        return new AvailabilityReport(AvailabilityStatus.AVAILABLE, "AuthMeReloaded API is ready.");
+    }
+
+    @Override
     public void validateStartup(Server server) {
         if (server == null) {
             return;
         }
-        if (!isPluginInstalled(server) || !bridge.isApiAvailable()) {
+        AvailabilityReport report = checkAvailability(server);
+        if (!report.isAvailable()) {
             throw new IllegalStateException(
-                "auth.mode=AUTHME requires AuthMeReloaded (plugin '" + AUTHME_PLUGIN_NAME
-                    + "' and " + AUTHME_API_CLASS + ") to be installed. Failing closed.");
+                "auth.mode=AUTHME requires AuthMeReloaded (" + AUTHME_API_CLASS + ") ["
+                    + report.status() + "]: " + report.detail() + " Failing closed.");
         }
     }
 
@@ -50,14 +80,14 @@ public final class AuthMeAuthProvider implements PlayerAuthProvider {
         }
         Server server = player.getServer();
         if (server == null || !bridge.isPluginEnabled(server) || !bridge.isApiAvailable()) {
-            return AuthResult.rejected(
+            return AuthResult.unavailable(
                 "Account linking is disabled because AuthMeReloaded is not active.");
         }
         boolean authenticated;
         try {
             authenticated = bridge.isAuthenticated(player);
         } catch (RuntimeException failure) {
-            return AuthResult.rejected(
+            return AuthResult.unknown(
                 "Unable to verify your AuthMe authentication state; failing closed.");
         }
         if (!authenticated) {
@@ -87,6 +117,10 @@ public final class AuthMeAuthProvider implements PlayerAuthProvider {
     interface AuthMeBridge {
         boolean isApiAvailable();
 
+        default boolean isApiInitialized() {
+            return isApiAvailable();
+        }
+
         boolean isPluginEnabled(Server server);
 
         boolean isAuthenticated(Player player);
@@ -101,6 +135,16 @@ public final class AuthMeAuthProvider implements PlayerAuthProvider {
             try {
                 resolveMethods();
                 return true;
+            } catch (ReflectiveOperationException | LinkageError e) {
+                return false;
+            }
+        }
+
+        @Override
+        public boolean isApiInitialized() {
+            try {
+                resolveMethods();
+                return getInstanceMethod.invoke(null) != null;
             } catch (ReflectiveOperationException | LinkageError e) {
                 return false;
             }

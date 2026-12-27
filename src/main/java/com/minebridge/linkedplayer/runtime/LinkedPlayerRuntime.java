@@ -9,7 +9,13 @@ import com.minebridge.api.discord.DiscordGuildUnbanEvent;
 import com.minebridge.api.discord.DiscordRoleService;
 import com.minebridge.api.extension.MineBridgeExtensionContext;
 import com.minebridge.linkedplayer.auth.AuthMeAuthProvider;
+import com.minebridge.linkedplayer.auth.AuthProviderRegistry;
 import com.minebridge.linkedplayer.auth.AutoAuthProvider;
+import com.minebridge.linkedplayer.auth.FloodgateAuthProvider;
+import com.minebridge.linkedplayer.auth.LibreLoginAuthProvider;
+import com.minebridge.linkedplayer.auth.LoginSecurityAuthProvider;
+import com.minebridge.linkedplayer.auth.NLoginAuthProvider;
+import com.minebridge.linkedplayer.auth.OpenLoginAuthProvider;
 import com.minebridge.linkedplayer.auth.PlayerAuthProvider;
 import com.minebridge.linkedplayer.auth.PremiumAuthProvider;
 import com.minebridge.linkedplayer.auth.SparkLoginUnsupportedAuthProvider;
@@ -80,6 +86,17 @@ public final class LinkedPlayerRuntime {
     private volatile BanSyncService banSyncService;
     private volatile ScheduledExecutorService roleScheduler;
     private volatile AuthMeSessionListener sessionListener;
+    private volatile java.util.function.Supplier<com.minebridge.linkedplayer.LinkedPlayerPlugin.ReloadResult> reloadHandler;
+    private final AtomicBoolean reloadingViaExtension = new AtomicBoolean();
+
+    public void setReloadHandler(
+            java.util.function.Supplier<com.minebridge.linkedplayer.LinkedPlayerPlugin.ReloadResult> reloadHandler) {
+        this.reloadHandler = reloadHandler;
+    }
+
+    public boolean isReloadingViaExtension() {
+        return reloadingViaExtension.get();
+    }
 
     public LinkedPlayerRuntime(JavaPlugin plugin, LinkedPlayerConfig config) {
         this.plugin = plugin;
@@ -95,13 +112,22 @@ public final class LinkedPlayerRuntime {
         }
         try {
             authProvider = createAuthProvider(config);
+            PlayerAuthProvider.AvailabilityReport availability = authProvider.checkAvailability(plugin.getServer());
+            if (!availability.isAvailable()) {
+                logProviderUnavailableDiagnostics(config, authProvider, availability);
+            }
             authProvider.validateStartup(plugin.getServer());
             plugin.getLogger().info("Selected identity provider: " + authProvider.getProviderName());
-            if (authProvider instanceof AutoAuthProvider auto && !auto.isAvailable()) {
-                plugin.getLogger().severe(
-                    "Account linking is DISABLED: server is running in offline-mode with no "
-                        + "trusted authentication provider (Velocity modern forwarding or AuthMeReloaded). "
-                        + "Offline UUIDs will never be trusted.");
+            if (authProvider instanceof AutoAuthProvider auto) {
+                for (String diag : auto.diagnostics()) {
+                    plugin.getLogger().info("Auth detection: " + diag);
+                }
+                if (!auto.isAvailable()) {
+                    plugin.getLogger().severe(
+                        "Account linking is DISABLED: server is running in offline-mode with no "
+                            + "unambiguous trusted authentication provider. Install a supported "
+                            + "auth plugin or configure Velocity modern forwarding.");
+                }
             }
 
             codeGenerator = new LinkingCodeGenerator();
@@ -161,6 +187,9 @@ public final class LinkedPlayerRuntime {
                 config.maxCodeGenerationAttempts(),
                 config.maxFailedEntriesPerCode(),
                 auditLogger);
+            if (plugin.getServer() != null && plugin.getServer().getScheduler() != null) {
+                linkingService.setAuthVerifier(this::verifyMinecraftPlayerAsync);
+            }
             banSyncService = new BanSyncService(
                 config.banSyncEnabled(),
                 parseSnowflakeOrZero(config.banSyncGuildId()),
@@ -226,9 +255,91 @@ public final class LinkedPlayerRuntime {
             roleSyncService, auditLogger);
         command.setExecutor(executor);
         command.setTabCompleter(executor);
-        AuthMeSessionListener listener = new AuthMeSessionListener(plugin, linkingService);
+        AuthMeSessionListener listener = new AuthMeSessionListener(plugin, linkingService, auditLogger);
         listener.register();
         this.sessionListener = listener;
+        PlayerAuthProvider activeAuth = this.authProvider;
+        if (activeAuth != null) {
+            activeAuth.registerListeners(plugin, uuid -> {
+                if (uuid == null || !isActive()) {
+                    return;
+                }
+                linkingService.cancelActiveByMinecraft(uuid).whenComplete((cancelled, failure) -> {
+                    if (failure != null) {
+                        plugin.getLogger().log(Level.WARNING,
+                            "Could not cancel pending linking attempt on session invalidation for UUID " + uuid,
+                            failure);
+                        return;
+                    }
+                    if (cancelled != null && cancelled > 0 && auditLogger != null) {
+                        try {
+                            auditLogger.record(new com.minebridge.linkedplayer.domain.AuditEvent(
+                                com.minebridge.linkedplayer.domain.AuditEvents.LINK_CANCELLED,
+                                com.minebridge.linkedplayer.domain.AuditEvent.SUCCESS,
+                                null,
+                                uuid.toString(),
+                                "SYSTEM",
+                                activeAuth.getId(),
+                                "session-invalidated;cancelled=" + cancelled,
+                                java.time.Instant.now()));
+                        } catch (RuntimeException auditFailure) {
+                            plugin.getLogger().log(Level.WARNING,
+                                "Failed to record session-invalidation audit event", auditFailure);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    private CompletableFuture<PlayerAuthProvider.AuthResult> verifyMinecraftPlayerAsync(java.util.UUID minecraftUuid) {
+        if (!isActive()) {
+            return CompletableFuture.completedFuture(
+                PlayerAuthProvider.AuthResult.unavailable("LinkedPlayer runtime is not active."));
+        }
+        PlayerAuthProvider activeAuth = this.authProvider;
+        if (activeAuth == null) {
+            return CompletableFuture.completedFuture(
+                PlayerAuthProvider.AuthResult.unavailable("No authentication provider is initialized."));
+        }
+        org.bukkit.Server server = plugin.getServer();
+        if (server == null) {
+            return CompletableFuture.completedFuture(
+                PlayerAuthProvider.AuthResult.unavailable("Server is unavailable."));
+        }
+        if (server.isPrimaryThread()) {
+            return CompletableFuture.completedFuture(verifyOnlinePlayer(server, activeAuth, minecraftUuid));
+        }
+        CompletableFuture<PlayerAuthProvider.AuthResult> future = new CompletableFuture<>();
+        try {
+            server.getScheduler().runTask(plugin, () -> {
+                try {
+                    future.complete(verifyOnlinePlayer(server, activeAuth, minecraftUuid));
+                } catch (Throwable t) {
+                    future.complete(PlayerAuthProvider.AuthResult.unknown(
+                        "Failed to verify Minecraft player authentication state."));
+                }
+            });
+        } catch (RuntimeException schedulingError) {
+            future.complete(PlayerAuthProvider.AuthResult.unavailable(
+                "Unable to schedule Minecraft authentication verification."));
+        }
+        return future;
+    }
+
+    private static PlayerAuthProvider.AuthResult verifyOnlinePlayer(
+            org.bukkit.Server server,
+            PlayerAuthProvider activeAuth,
+            java.util.UUID minecraftUuid) {
+        org.bukkit.entity.Player player = server.getPlayer(minecraftUuid);
+        if (player == null || !player.isOnline()) {
+            return PlayerAuthProvider.AuthResult.rejected(
+                "Minecraft player must be online and authenticated.");
+        }
+        PlayerAuthProvider.AuthResult result = activeAuth.verify(player);
+        return result != null
+            ? result
+            : PlayerAuthProvider.AuthResult.unknown("Authentication provider returned null.");
     }
 
     public void stopBukkitAdmission() {
@@ -292,6 +403,15 @@ public final class LinkedPlayerRuntime {
         if (listener != null) {
             listener.unregister();
             sessionListener = null;
+        }
+        PlayerAuthProvider activeAuth = authProvider;
+        if (activeAuth != null) {
+            try {
+                activeAuth.unregisterListeners();
+            } catch (Throwable cleanupFailure) {
+                plugin.getLogger().log(Level.WARNING,
+                    "Failed to unregister auth provider listeners", cleanupFailure);
+            }
         }
 
         DatabaseManager db = database;
@@ -423,6 +543,19 @@ public final class LinkedPlayerRuntime {
                 "MineBridge-LinkedPlayer slash commands require MineBridge-Core BOT mode "
                     + "(or HYBRID mode), but MineBridge-Core is configured in WEBHOOK mode.");
         }
+        java.util.function.Supplier<com.minebridge.linkedplayer.LinkedPlayerPlugin.ReloadResult> handler =
+            this.reloadHandler;
+        if (handler != null && reloadingViaExtension.compareAndSet(false, true)) {
+            try {
+                com.minebridge.linkedplayer.LinkedPlayerPlugin.ReloadResult outcome = handler.get();
+                if (outcome != null && !outcome.successful()) {
+                    throw new IllegalStateException(outcome.message());
+                }
+                return;
+            } finally {
+                reloadingViaExtension.set(false);
+            }
+        }
         SlashCommandRegistrar registrar = context.getSlashCommands();
         activeSlashRegistrar = registrar;
         if (slashCommandsRegistered.compareAndSet(false, true)) {
@@ -430,6 +563,18 @@ public final class LinkedPlayerRuntime {
         }
         registerComponents(context);
         bindCoreDiscordServices(context);
+    }
+
+    private void logProviderUnavailableDiagnostics(
+            LinkedPlayerConfig cfg,
+            PlayerAuthProvider provider,
+            PlayerAuthProvider.AvailabilityReport report) {
+        plugin.getLogger().severe("[LinkedPlayer] Authentication provider unavailable.");
+        plugin.getLogger().severe("[LinkedPlayer] Configured auth.mode: " + cfg.authMode());
+        plugin.getLogger().severe("[LinkedPlayer] Provider: " + provider.getProviderName());
+        plugin.getLogger().severe("[LinkedPlayer] Status: " + report.status() + " - " + report.detail());
+        plugin.getLogger().severe("[LinkedPlayer] Account linking is disabled until a valid provider is available.");
+        plugin.getLogger().severe("[LinkedPlayer] Action: Install/enable the configured provider or set auth.mode to AUTO, then run /linkedplayer reload.");
     }
 
     private static long parseSnowflakeOrZero(String value) {
@@ -449,10 +594,20 @@ public final class LinkedPlayerRuntime {
 
     private static PlayerAuthProvider createAuthProvider(LinkedPlayerConfig config) {
         return switch (config.authMode()) {
-            case AUTO -> new AutoAuthProvider(config.requireOnlineMode());
+            case AUTO -> new AutoAuthProvider(
+                config.requireOnlineMode(),
+                config.preferredProvider(),
+                new AuthProviderRegistry(config),
+                config.isProviderEnabled("floodgate"),
+                new FloodgateAuthProvider());
             case PREMIUM -> new PremiumAuthProvider();
+            case FLOODGATE -> new FloodgateAuthProvider();
             case TRUSTED_PROXY -> new TrustedProxyAuthProvider();
             case AUTHME -> new AuthMeAuthProvider();
+            case NLOGIN -> new NLoginAuthProvider();
+            case OPENLOGIN -> new OpenLoginAuthProvider();
+            case LIBRELOGIN -> new LibreLoginAuthProvider();
+            case LOGINSECURITY -> new LoginSecurityAuthProvider();
             case SPARK_LOGIN -> new SparkLoginUnsupportedAuthProvider();
         };
     }

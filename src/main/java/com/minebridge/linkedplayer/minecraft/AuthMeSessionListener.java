@@ -1,5 +1,8 @@
 package com.minebridge.linkedplayer.minecraft;
 
+import com.minebridge.linkedplayer.domain.AuditEvent;
+import com.minebridge.linkedplayer.domain.AuditEvents;
+import com.minebridge.linkedplayer.domain.AuditLogger;
 import com.minebridge.linkedplayer.domain.LinkingService;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
@@ -12,6 +15,7 @@ import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.lang.reflect.Method;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -25,10 +29,19 @@ public final class AuthMeSessionListener implements Listener {
 
     private final JavaPlugin plugin;
     private final LinkingService linkingService;
+    private final AuditLogger auditLogger;
 
     public AuthMeSessionListener(JavaPlugin plugin, LinkingService linkingService) {
+        this(plugin, linkingService, AuditLogger.NOOP);
+    }
+
+    public AuthMeSessionListener(
+            JavaPlugin plugin,
+            LinkingService linkingService,
+            AuditLogger auditLogger) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.linkingService = Objects.requireNonNull(linkingService, "linkingService");
+        this.auditLogger = auditLogger == null ? AuditLogger.NOOP : auditLogger;
     }
 
     @SuppressWarnings("unchecked")
@@ -76,15 +89,15 @@ public final class AuthMeSessionListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         if (event != null) {
-            cancelPendingFor(event.getPlayer());
+            cancelPendingFor(event.getPlayer(), "player-disconnect");
         }
     }
 
     void onAuthMeLogout(Player player) {
-        cancelPendingFor(player);
+        cancelPendingFor(player, "authme-logout");
     }
 
-    private void cancelPendingFor(Player player) {
+    private void cancelPendingFor(Player player, String reason) {
         if (player == null) {
             return;
         }
@@ -92,11 +105,28 @@ public final class AuthMeSessionListener implements Listener {
         if (uuid == null) {
             return;
         }
-        linkingService.cancelActiveByMinecraft(uuid).whenComplete((ignored, failure) -> {
+        linkingService.cancelActiveByMinecraft(uuid).whenComplete((cancelled, failure) -> {
             if (failure != null) {
                 plugin.getLogger().log(Level.WARNING,
                     "Could not cancel pending linking attempt on logout for UUID " + uuid,
                     failure);
+                return;
+            }
+            if (cancelled != null && cancelled > 0) {
+                try {
+                    auditLogger.record(new AuditEvent(
+                        AuditEvents.LINK_CANCELLED,
+                        AuditEvent.SUCCESS,
+                        null,
+                        uuid.toString(),
+                        "SYSTEM",
+                        reason,
+                        "cancelled=" + cancelled,
+                        Instant.now()));
+                } catch (RuntimeException auditFailure) {
+                    plugin.getLogger().log(Level.WARNING,
+                        "Failed to record logout cancellation audit event", auditFailure);
+                }
             }
         });
     }

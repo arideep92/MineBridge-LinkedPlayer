@@ -1,58 +1,70 @@
-# Minecraft UUID security:
-# Keep this true for online-mode=true servers.
-# Set to false ONLY behind authenticated proxy forwarding (Velocity modern forwarding)
-# with network isolation, and set auth.mode to TRUSTED_PROXY.
-security:
-  require-online-mode: true
+# MineBridge-LinkedPlayer
+# Connect Minecraft player identities with Discord accounts.
+# Reload changes with /linkedplayer reload (or /mb reload).
 
+# Authentication & identity verification.
+# Default AUTO detects the server environment safely (per player for Java/Bedrock):
+#   - Floodgate Bedrock -> routes verified Bedrock connections to Floodgate
+#   - online-mode=true  -> selects PREMIUM for Java players automatically
+#   - online-mode=false -> selects Velocity modern forwarding (if configured),
+#                          or the single enabled supported Java auth plugin
+#   - ambiguous/missing -> fails closed (disables linking)
 auth:
-  # Supported modes:
-  #   AUTO          - Automatically selects PREMIUM (online-mode=true), TRUSTED_PROXY (Velocity
-  #                   modern forwarding when require-online-mode=false), or AUTHME (AuthMeReloaded
-  #                   when require-online-mode=false). Fails closed if none is available.
-  #   PREMIUM       - Requires Paper/Spigot online-mode=true and security.require-online-mode=true (recommended)
-  #   TRUSTED_PROXY - Requires security.require-online-mode=false, Paper online-mode=false, AND
-  #                   Paper Velocity modern forwarding (proxies.velocity.enabled=true, online-mode=true,
-  #                   non-empty secret in paper-global.yml) + backend network isolation.
-  #                   Legacy BungeeCord forwarding is rejected.
-  #   AUTHME        - For cracked/offline-mode servers with AuthMeReloaded installed and
-  #                   security.require-online-mode=false. Only AuthMe-authenticated players can link.
+  # Values: AUTO, PREMIUM, FLOODGATE (alias: BEDROCK), TRUSTED_PROXY, AUTHME, NLOGIN,
+  #         OPENLOGIN, LIBRELOGIN, LOGINSECURITY, SPARK_LOGIN (unsupported; fails closed)
   mode: AUTO
 
+  # Used only when auth.mode=AUTO detects multiple external Java auth plugins.
+  # Values: AUTO, authme, nlogin, openlogin, librelogin, loginsecurity
+  provider: AUTO
+
+  # Enable/disable detection of individual optional authentication plugins.
+  providers:
+    floodgate:
+      enabled: true
+    authme:
+      enabled: true
+    nlogin:
+      enabled: true
+    openlogin:
+      enabled: true
+    librelogin:
+      enabled: true
+    loginsecurity:
+      enabled: true
+    sparklogin:
+      enabled: true
+
+security:
+  # Keep true on online-mode=true servers.
+  # Set to false ONLY on offline-mode servers using a verified auth plugin
+  # (AuthMe, nLogin, OpeNLogin, LibreLogin, LoginSecurity) or Velocity modern
+  # forwarding with backend firewall isolation (TRUSTED_PROXY).
+  require-online-mode: true
+
+# Linking code lifetimes and collision retries.
 linking:
-  # Six-digit code lifetime. Five minutes is the recommended default:
-  # long enough to switch to Discord, short enough to limit guessing.
   code-lifetime-seconds: 300
-  # Window to press Confirm after entering the code in Discord.
   confirmation-lifetime-seconds: 300
-  # How many fresh codes to generate if a generated code collides with an
-  # existing code digest before giving up.
   max-code-generation-attempts: 5
 
+# Brute-force and per-code failure protections.
 verification:
-  # Per-Discord-user limit on /link code entries per minute. Guessing a
-  # six-digit code is also bounded by its 5-minute expiry.
   code-entry-per-minute: 5
-  # A code whose digest was entered but rejected for conflicts this many
-  # times is cancelled and can never be used again. 0 = no per-code limit.
   max-failed-entries-per-code: 3
 
+# Bukkit permission nodes.
 permissions:
   redeem: linkedplayer.redeem
   status: linkedplayer.status
   unlink: linkedplayer.unlink
 
+# Per-user request rate limits.
 rate-limit:
   discord-start-per-minute: 5
   minecraft-redeem-per-minute: 5
 
-# Discord role synchronization (optional).
-# Grants linked-role-id to a Discord user after a successful link and
-# removes it on unlink (if remove-on-unlink is true).
-# Requires MineBridge-Core >= 1.6.0 (MineBridge-API >= 1.1.0) in BOT or
-# HYBRID mode with MANAGE_ROLES permission and role hierarchy above the
-# target role. If Core is disconnected or lacks the capability, operations
-# report UNAVAILABLE (never silently succeeding).
+# Optional Discord role synchronization (requires MineBridge Core 1.7.0+ / API 1.3.0+ in BOT/HYBRID mode).
 roles:
   enabled: false
   guild-id: ""
@@ -60,24 +72,18 @@ roles:
   remove-on-unlink: true
   max-retries: 3
 
-# Persistent audit log (see /link logs). Events older than this many days
-# are pruned at startup. 0 = keep forever.
-audit:
-  retention-days: 90
-
-# Discord-to-Minecraft ban synchronization (optional, disabled by default).
-# When a user is banned from ban-sync.guild-id, the linked authenticated
-# Minecraft UUID is banned. Only bans this extension created are ever
-# auto-removed, and only when auto-unban is true.
-# WARNING (auto-unban): unbanning on Discord unban assumes the Discord
-# decision is authoritative; a mistaken Discord unban also unbans Minecraft.
-# Requires MineBridge-Core >= 1.6.0 (MineBridge-API >= 1.1.0) in BOT or
-# HYBRID mode with Guild Moderation events enabled.
+# Optional Discord-to-Minecraft ban synchronization (disabled by default).
+# Only bans created by this extension are auto-removed when auto-unban is true.
 ban-sync:
   enabled: false
   guild-id: ""
   auto-unban: false
 
+# Persistent audit log retention (0 = keep forever).
+audit:
+  retention-days: 90
+
+# SQLite storage and HMAC-SHA256 secret file (relative to plugin data folder).
 database:
   file: linked-player.db
   busy-timeout-millis: 5000

@@ -2,6 +2,28 @@
 
 All notable changes to MineBridge-LinkedPlayer are documented in this file.
 
+## [1.1.0] - 2026-12-27
+
+### Added
+- Enforced minimum `MineBridge-Core >= 1.7.0` / `MineBridge-API >= 1.3.0` via `CoreCompatibility` and `ExtensionDescriptor#minimumApiVersion(1.3.0)` (fails closed with a clear diagnostic on older Core versions such as `1.6.0`).
+- `/linkedplayer reload` (permission `linkedplayer.admin`, console-supported) routes through the public `ExtensionLifecycleService` (`MineBridgeAPI#getExtensionLifecycleService()`) with zero reflective access to Core internals, using candidate-and-swap runtime reload that preserves the previous working runtime if validation fails.
+- Configuration recovery and migration in `LinkedPlayerConfig.loadFromPath`: normalizes case/whitespace, migrates `AUTHEME` → `AUTHME`, `LIBLOGIN` → `LIBRELOGIN`, and `BEDROCK` → `FLOODGATE` idempotently, and backs up + recovers corrupted YAML or unknown `auth.mode` safely to `AUTO`.
+- Two-stage Paper lifecycle separation: `onLoad()` only registers with `MineBridgeBootstrap`; runtime startup and optional auth-provider validation run in `onEnable()` after `depend`/`softdepend` plugins have enabled.
+- Multi-provider authentication architecture (`PlayerAuthProvider.AuthState` distinguishing `AUTHENTICATED`, `NOT_AUTHENTICATED`, `UNKNOWN`, and `PROVIDER_UNAVAILABLE`, plus `AvailabilityStatus` and `AuthProviderRegistry`).
+- Reflection-isolated optional adapters (zero bundled classes) for:
+  - **Floodgate (Minecraft Bedrock)** (`FloodgateAuthProvider`: `FloodgateApi#isFloodgatePlayer`, `#getPlayer`, matching `getCorrectUniqueId()`, non-blank XUID validation without logging raw XUIDs, and linked Java UUID verification).
+  - **nLogin** (`NLoginAuthProvider`: `nLoginAPI#isAvailable()` and `#isAuthenticated(String)`).
+  - **OpeNLogin / OpeNLogin-Reborn** (`OpenLoginAuthProvider`: `OpenLoginBukkit#getLoginManagement()#isAuthenticated(String)`).
+  - **LibreLogin / LibreLoginNext** (`LibreLoginAuthProvider`: `LibreLoginApi.find()` and `AuthorizationProvider#isAuthorized`).
+  - **LoginSecurity** (`LoginSecurityAuthProvider`: `SessionManager#getPlayerSession`, `isLoggedIn()`, `AuthMode.AUTHENTICATED`, and `AuthModeChangedEvent` invalidation).
+- Per-player Java/Bedrock routing in `AutoAuthProvider`: verified Floodgate connections route to `FloodgateAuthProvider` on both online-mode and offline-mode servers without counting as ambiguity against Java offline auth plugins.
+- Ambiguity protection in `AutoAuthProvider`: fails closed if multiple external Java providers are installed without explicit `auth.mode` or `auth.provider` disambiguation, plus `auth.providers.<name>.enabled` toggles (`floodgate`, `authme`, `nlogin`, `openlogin`, `librelogin`, `loginsecurity`, `sparklogin`).
+- `plugin.yml` `softdepend` entries for `floodgate`, `nLogin`, `OpeNLogin`, `LibreLogin`, and `LoginSecurity`.
+
+### Security
+- Enforced live Minecraft player authentication verification in `LinkingService` at Discord code entry (`enterCodeFromDiscord`) and immediately before link confirmation (`confirmLinking` / `confirmLinkingAttempt`), cancelling pending attempts and auditing rejections if authentication is lost, `UNKNOWN`, or `PROVIDER_UNAVAILABLE`.
+- Kept `SPARK_LOGIN` (`SparkLogin`) explicitly unsupported and fail-closed due to the absence of a public authentication-state API in `PavitraXD/Spark-Login`.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
