@@ -55,8 +55,8 @@ Configure `auth.mode` and `security.require-online-mode` in `plugins/MineBridge-
 
 | `auth.mode` | `security.require-online-mode` | Behavior & Requirements |
 | --- | --- | --- |
-| `AUTO` | `true` or `false` | Automatically selects `PREMIUM` (`online-mode=true`), `TRUSTED_PROXY` (Velocity modern forwarding when `require-online-mode=false`), or `AUTHME` (AuthMeReloaded when `require-online-mode=false`). Disables linking (fails closed) if no trusted provider is available. |
-| `PREMIUM` *(default)* | `true` | Requires Paper `online-mode=true`. Rejects offline-mode servers and offline (`OfflinePlayer:`) UUIDs. |
+| `AUTO` *(default)* | `true` or `false` | Automatically selects `PREMIUM` (`online-mode=true`), `TRUSTED_PROXY` (Velocity modern forwarding when `require-online-mode=false`), or `AUTHME` (AuthMeReloaded when `require-online-mode=false`). Fails closed (disables linking) if the server is offline-mode with `require-online-mode=true`, or if no trusted provider is available. |
+| `PREMIUM` | `true` | Requires Paper `online-mode=true`. Rejects offline-mode servers and offline (`OfflinePlayer:`) UUIDs. |
 | `TRUSTED_PROXY` | `false` | Requires Paper `online-mode=false` **and** Paper Velocity modern forwarding (`proxies.velocity.enabled: true`, `proxies.velocity.online-mode: true`, and a non-empty `proxies.velocity.secret` in `paper-global.yml`). Legacy BungeeCord forwarding is rejected. **Backend network isolation (firewall/private network) is mandatory and cannot be independently verified by this plugin.** |
 | `AUTHME` | `false` | For cracked/offline-mode servers running **AuthMeReloaded**. Verifies `AuthMeApi.getInstance().isAuthenticated(player)` before linking, cancels active attempts on AuthMe `LogoutEvent` / disconnect, and fails closed if AuthMe is missing or disabled. |
 | `SPARK_LOGIN` | `true` or `false` | **Unsupported.** Fails closed at startup and rejects all linking attempts because Spark Login's authentication API is not integrated. |
@@ -69,8 +69,8 @@ Configure `auth.mode` and `security.require-online-mode` in `plugins/MineBridge-
 
 ## Configuration Reference (`config.yml`)
 
-- `security.require-online-mode` (`true`): Must match `auth.mode` (`true` for `PREMIUM`, `false` for `TRUSTED_PROXY`).
-- `auth.mode` (`PREMIUM`): `PREMIUM`, `TRUSTED_PROXY`, or `SPARK_LOGIN`.
+- `security.require-online-mode` (`true`): Must match `auth.mode` (`true` for `PREMIUM`, `false` for `TRUSTED_PROXY` and `AUTHME`; `AUTO` accepts either, failing closed if the server is offline-mode while `true`).
+- `auth.mode` (`AUTO`): `AUTO`, `PREMIUM`, `TRUSTED_PROXY`, `AUTHME`, or `SPARK_LOGIN` (unsupported; fails closed).
 - `linking.code-lifetime-seconds` (`300`): Lifetime of a 6-digit code in seconds (`1..86400`).
 - `linking.confirmation-lifetime-seconds` (`300`): Window to confirm after entering the code (`1..86400`).
 - `linking.max-code-generation-attempts` (`5`): Retries on digest collision (`1..20`).
@@ -93,7 +93,7 @@ Configure `auth.mode` and `security.require-online-mode` in `plugins/MineBridge-
 
 ## Role & Ban Synchronization — Core Integration Status
 
-`MineBridge-LinkedPlayer` `1.0.0` integrates with `MineBridge-Core` `1.6.0+` (`minebridge-api` `1.1.0+`) via `CoreDiscordRoleGateway` and `DiscordGuildEventRegistrar`, without creating a second JDA client:
+`MineBridge-LinkedPlayer` `1.0.0` compiles against `MineBridge-API` `1.1.0` (`compileOnly`; neither API nor Core classes are bundled in the shaded JAR) and integrates at runtime with `MineBridge-Core` `1.6.0+` (`MineBridge-API` `1.2.0`) via `CoreDiscordRoleGateway` and `DiscordGuildEventRegistrar`, without creating a second JDA client:
 
 - **Role sync**: When `roles.enabled: true`, `RoleSyncService` invokes Core's `DiscordRoleService` (`MANAGE_ROLES` + role hierarchy validated by Core) with bounded retries and persistent audit logging. If Core is disconnected or lacks the capability, it reports `UNAVAILABLE` (never silently succeeding).
 - **Ban sync**: When `ban-sync.enabled: true`, `LinkedPlayerRuntime` subscribes to Core's `DiscordGuildEventRegistrar` for `DiscordGuildBanEvent` / `DiscordGuildUnbanEvent`, enforcing guild filtering, linked-UUID-only bans, and extension-owned auto-unban tracking in `synced_bans`.
